@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Muqi.SourceHost</AssemblyName></PropertyGroup>
+  <PropertyGroup>
+    <ApplicationIcon>../Desktop/Assets/muqi.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Infrastructure/Infrastructure.csproj" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <InternalsVisibleTo Include="Contract" />
+  </ItemGroup>
+</Project>

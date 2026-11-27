@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/SourceHost/SourceHost.csproj" />
+    <ProjectReference Include="../../src/PlayerHost/PlayerHost.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <Target Name="CopyTestPlayer" AfterTargets="Build">
+    <ItemGroup><TestPlayer Include="../../src/PlayerHost/bin/$(Configuration)/$(TargetFramework)/Muqi.PlayerHost.*" /></ItemGroup>
+    <Copy SourceFiles="@(TestPlayer)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

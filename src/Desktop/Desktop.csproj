@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>WinExe</OutputType><UseWPF>true</UseWPF><AssemblyName>Muqi</AssemblyName><ApplicationManifest>../app.manifest</ApplicationManifest></PropertyGroup>
+  <PropertyGroup>
+    <ApplicationIcon>Assets/muqi.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets/muqi.png;Assets/muqi.ico" />
+    <Compile Include="../Ui/*.cs" Link="Ui/%(Filename)%(Extension)" />
+    <Content Include="../../licenses/Lucide.txt" Link="licenses/Lucide.txt" CopyToOutputDirectory="PreserveNewest" />
+    <ProjectReference Include="../Infrastructure/Infrastructure.csproj" />
+    <ProjectReference Include="../PlayerHost/PlayerHost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../SourceHost/SourceHost.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <Target Name="CopyHosts" AfterTargets="Build">
+    <ItemGroup>
+      <HostFiles Include="../PlayerHost/bin/$(Configuration)/$(TargetFramework)/Muqi.PlayerHost.*" />
+      <HostFiles Include="../SourceHost/bin/$(Configuration)/$(TargetFramework)/Muqi.SourceHost.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(HostFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(MuqiLibMpvPath)' != ''" SourceFiles="$(MuqiLibMpvPath)"
+      DestinationFiles="$(OutDir)libmpv-2.dll" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

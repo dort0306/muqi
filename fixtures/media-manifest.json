@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "generator": "FFmpeg N-124093-g5134b0aceb-20260424",
+  "samples": [
+    {
+      "file": "test-pattern.mp4",
+      "sha256": "1942e0bcff4fd1b1f27e46af874c1114a088184bb1a1d339a99044258c3445d9",
+      "container": "MP4",
+      "duration_ms": 9000,
+      "video": { "codec": "MPEG-4 Part 2", "profile": "Simple Profile", "format": "yuv420p", "width": 320, "height": 180, "fps": "24/1" },
+      "audio": [],
+      "subtitles": [],
+      "source": "Synthetic test pattern generated with FFmpeg testsrc2",
+      "ffmpeg_arguments": ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-t", "9", "-c:v", "mpeg4", "-q:v", "5", "-movflags", "+faststart", "test-pattern.mp4"]
+    },
+    {
+      "file": "h264-aac.mp4",
+      "sha256": "5cafd90064902d1da0fc1b6981dc6d999321622480481b7c26184b33d3406e3d",
+      "container": "MP4",
+      "duration_ms": 9000,
+      "video": { "codec": "H.264", "profile": "Constrained Baseline", "format": "yuv420p", "width": 320, "height": 180, "fps": "24/1", "keyframes_ms": [0] },
+      "audio": [{ "codec": "AAC", "profile": "LC", "sample_rate_hz": 48000, "channels": 1 }],
+      "subtitles": [],
+      "source": "Synthetic test pattern and a 440 Hz tone generated with FFmpeg testsrc2 and sine",
+      "ffmpeg_arguments": ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "9", "-c:v", "libopenh264", "-b:v", "500k", "-c:a", "aac", "-movflags", "+faststart", "h264-aac.mp4"]
+    }
+  ]
+}

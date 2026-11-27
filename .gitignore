@@ -1,0 +1,8 @@
+/PRD.md
+**/bin/
+**/obj/
+/artifacts/
+/.native-test/
+*.user
+.vs/
+/docs/

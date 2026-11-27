@@ -1,0 +1,9 @@
+<Solution>
+  <Project Path="src/Domain/Domain.csproj" />
+  <Project Path="src/Application/Application.csproj" />
+  <Project Path="src/Infrastructure/Infrastructure.csproj" />
+  <Project Path="src/SourceHost/SourceHost.csproj" />
+  <Project Path="src/PlayerHost/PlayerHost.csproj" />
+  <Project Path="src/Desktop/Desktop.csproj" />
+  <Project Path="tests/Contract/Contract.csproj" />
+</Solution>

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>WinExe</OutputType><UseWPF>true</UseWPF><AssemblyName>Muqi.PlayerHost</AssemblyName><ApplicationManifest>../app.manifest</ApplicationManifest></PropertyGroup>
+  <PropertyGroup>
+    <ApplicationIcon>../Desktop/Assets/muqi.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="../Desktop/Assets/muqi.png" Link="Assets/muqi.png" />
+    <Resource Include="../Desktop/Assets/muqi.ico" Link="Assets/muqi.ico" />
+    <ProjectReference Include="../Infrastructure/Infrastructure.csproj" />
+    <Compile Include="../Ui/*.cs" Link="Ui/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
