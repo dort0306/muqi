@@ -8,21 +8,33 @@ using Muqi.Application;
 
 namespace Muqi.Ui;
 
+/// <summary>
+/// Resolves the shared design tokens once and publishes them as dynamic resources, so the library
+/// window, the dialogs and the isolated player host all follow the same palette and theme switch.
+/// </summary>
 internal sealed class Appearance : IDisposable
 {
+    // Background layers go from furthest (window) to nearest (hovered control) so surfaces can stack.
     private static readonly (string Key, uint Dark, uint Light)[] Palette =
     [
-        ("Background", 0xFF101118, 0xFFF6F4EF), ("Panel", 0xFF1D202B, 0xFFFFFDF8),
-        ("Surface", 0xFF252631, 0xFFEFEAE2), ("Line", 0xFF383B49, 0xFFC9C1B5),
-        ("Ink", 0xFFF7F3EF, 0xFF23242C), ("Muted", 0xFFBFC0CC, 0xFF565761),
-        ("Accent", 0xFFFFC984, 0xFF8E441E), ("AccentInk", 0xFF21170E, 0xFFFFFFFF),
-        ("Hover", 0xFF292C38, 0xFFE9E1D5), ("Selection", 0xFF352C2C, 0xFFF4DFCE),
-        ("SelectionEdge", 0xFFA98160, 0xFFAE6A41), ("Track", 0xFF494656, 0xFFC8BCAE),
-        ("Sidebar", 0xFF15161F, 0xFFF0ECE4), ("TitleBar", 0xFF191A23, 0xFFFFFCF6),
-        ("CloseHover", 0xFFAA3545, 0xFFA42E40), ("CloseInk", 0xFFFFFFFF, 0xFFFFFFFF),
-        ("HeroNear", 0xFA151720, 0xFCF9F5EE), ("HeroBody", 0xEF151720, 0xF7F9F5EE),
-        ("HeroMiddle", 0xD5151720, 0xE8F9F5EE), ("HeroFar", 0x34151720, 0x38F9F5EE),
-        ("PlaceholderStart", 0xFF433841, 0xFFE9DED1), ("PlaceholderEnd", 0xFF1B1D27, 0xFFEEEAE2)
+        ("Background", 0xFF0A0B10, 0xFFF7F4EE), ("Sidebar", 0xFF0D0E14, 0xFFF1EDE5),
+        ("Panel", 0xFF14161E, 0xFFFFFDF9), ("Surface", 0xFF1A1D27, 0xFFF2EDE4),
+        ("Elevated", 0xFF222633, 0xFFE9E2D6), ("Line", 0xFF282C39, 0xFFDBD3C6),
+        ("LineSoft", 0xFF1D202B, 0xFFEAE4D9),
+        ("Ink", 0xFFF5F3EF, 0xFF1E1F26), ("Muted", 0xFFA5A9B7, 0xFF5B5D67),
+        ("Faint", 0xFF757A89, 0xFF8B8D96),
+        ("Accent", 0xFFFFB869, 0xFFAC531E), ("AccentSoft", 0x2EFFB869, 0x22AC531E),
+        ("AccentInk", 0xFF241708, 0xFFFFFFFF),
+        ("Hover", 0xFF20242F, 0xFFEDE6DA), ("Selection", 0xFF2C251A, 0xFFF6E4D0),
+        ("SelectionEdge", 0xFFC08A54, 0xFFB1734A), ("Track", 0xFF343849, 0xFFCEC5B6),
+        ("TitleBar", 0xFF0D0E14, 0xFFFFFBF5),
+        ("CloseHover", 0xFFB33B44, 0xFFA42E40), ("CloseInk", 0xFFFFFFFF, 0xFFFFFFFF),
+        ("HeroNear", 0xFF14161E, 0xFFFFFDF9), ("HeroBody", 0xEA14161E, 0xF2FFFDF9),
+        ("HeroMiddle", 0xC414161E, 0xDEFFFDF9), ("HeroFar", 0x0014161E, 0x00FFFDF9),
+        ("PlaceholderStart", 0xFF3A3346, 0xFFE7DFD1), ("PlaceholderEnd", 0xFF15171F, 0xFFF6F2EA),
+        ("Success", 0xFF57D2A6, 0xFF1B8262), ("Warning", 0xFFF0BE6A, 0xFF8F6412),
+        ("Danger", 0xFFE4737B, 0xFFAC3641),
+        ("Scrim", 0xF007080C, 0xF0F7F4EE), ("Shadow", 0x7F000000, 0x33000000)
     ];
 
     private readonly ResourceDictionary resources;
@@ -59,8 +71,8 @@ internal sealed class Appearance : IDisposable
             var brush = new SolidColorBrush(color);
             brush.Freeze();
             resources[key] = brush;
-            if (key.StartsWith("Hero", StringComparison.Ordinal) || key.StartsWith("Placeholder", StringComparison.Ordinal))
-                resources[key + "Color"] = color;
+            // Gradients address the same token as a Color, so every key publishes both forms.
+            resources[key + "Color"] = color;
         }
     }
 
@@ -68,9 +80,9 @@ internal sealed class Appearance : IDisposable
 
     private static Color ContrastColor(string key) => key switch
     {
-        "Ink" or "Muted" or "Line" or "Track" or "SelectionEdge" => SystemColors.WindowTextColor,
-        "Accent" or "CloseHover" or "Hover" or "Selection" => SystemColors.HighlightColor,
-        "AccentInk" or "CloseInk" => SystemColors.HighlightTextColor,
+        "Ink" or "Muted" or "Line" or "LineSoft" or "Track" or "SelectionEdge" or "Faint" => SystemColors.WindowTextColor,
+        "Accent" or "CloseHover" or "Hover" or "Selection" or "Elevated" or "PlaceholderStart" => SystemColors.HighlightColor,
+        "AccentInk" or "CloseInk" or "Success" or "Warning" or "Danger" => SystemColors.HighlightTextColor,
         _ => SystemColors.WindowColor
     };
 

@@ -7,8 +7,11 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shell;
 using System.Windows.Threading;
 using Muqi.Application;
 using Muqi.Domain;
@@ -19,6 +22,8 @@ namespace Muqi.PlayerHost;
 
 internal sealed class PlayerWindow : Window
 {
+    private static readonly DrawingImage PlayThumbnail = ThumbnailIcon("play");
+    private static readonly DrawingImage PauseThumbnail = ThumbnailIcon("pause");
     private readonly HostChannel channel;
     private readonly PlayerRequest request;
     private readonly VideoSurface surface = new() { Focusable = false };
@@ -29,23 +34,34 @@ internal sealed class PlayerWindow : Window
     private readonly HashSet<string> autoUsed = [];
     private readonly SegmentPrompt prompt = new();
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
-    private readonly TextBlock timecode = new() { Text = "00:00 / 00:00", FontFamily = new FontFamily("Consolas"),
-        FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(7, 0, 6, 0) };
-    private readonly Slider timeline = new() { Margin = new Thickness(5, 0, 0, 0), IsEnabled = false };
+    private readonly TextBlock timecode = new() { Text = "00:00", FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+        FontSize = 12, VerticalAlignment = VerticalAlignment.Center, MinWidth = 48, TextAlignment = TextAlignment.Right };
+    private readonly TextBlock durationLabel = new() { Text = "--:--", FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+        FontSize = 12, VerticalAlignment = VerticalAlignment.Center, MinWidth = 48, Margin = new Thickness(4, 0, 0, 0) };
+    private readonly Slider timeline = new() { IsEnabled = false, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Canvas chapterMarks = new() { IsHitTestVisible = false, Height = 16, VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(7, 0, 7, 0) };
     private readonly Grid video = new() { Background = Brushes.Transparent };
     private readonly Border chrome;
     private readonly WindowFrame windowFrame;
     private readonly Appearance appearance;
     private readonly Border statusCard;
+    private readonly Border titleCard, osdCard;
+    private readonly IconGlyph osdGlyph;
+    private readonly TextBlock osdText;
+    private readonly Button closeButton;
+    private readonly DispatcherTimer osdTimer = new() { Interval = TimeSpan.FromMilliseconds(1400) };
     private readonly Button fullscreenButton, mute, chaptersButton, settingsButton;
     private readonly Slider volume;
-    private readonly Button pause;
+    private readonly Button pause, previousEpisode, nextEpisode;
+    private readonly ThumbButtonInfo thumbnailPause;
     private readonly Button skip;
     private readonly Button undo;
     private readonly Button audio;
     private readonly Button subtitles;
     private readonly Border cue;
     private readonly TimelinePreview preview;
+    private bool compact;
     private Mpv? mpv;
     private string state = "Opening";
     private long sequence, position, duration, lastSave, lastNatural = -1, openingAt;
@@ -61,6 +77,7 @@ internal sealed class PlayerWindow : Window
     private int poll;
     private ContextMenu? currentMenu;
     private Task latestUpdate = Task.CompletedTask;
+    private EpisodeDirection? episodeChange;
 
     public PlayerWindow(HostChannel channel, PlayerRequest request)
     {
@@ -81,14 +98,16 @@ internal sealed class PlayerWindow : Window
         var panel = new Grid { Focusable = true, ClipToBounds = true, UseLayoutRounding = true };
         panel.RowDefinitions.Add(new RowDefinition());
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
         var controls = new Grid();
         controls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         controls.ColumnDefinitions.Add(new ColumnDefinition());
         controls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        chrome = new Border { BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(8, 3, 8, 3), Child = controls };
-        chrome.SetResourceReference(Border.BackgroundProperty, "Panel");
+        chrome = new Border { BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(12, 8, 12, 8), Child = controls };
+        chrome.SetResourceReference(Border.BackgroundProperty, "Surface");
         chrome.SetResourceReference(Border.BorderBrushProperty, "Line");
-        var overlays = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+
+        var overlayLayer = new Grid();
         video.Children.Add(surface);
         void ToggleFromVideo()
         {
@@ -104,18 +123,47 @@ internal sealed class PlayerWindow : Window
             ToggleFromVideo();
         };
         panel.Children.Add(video);
-        panel.Children.Add(overlays);
+        panel.Children.Add(overlayLayer);
         var previewLayer = new Canvas { IsHitTestVisible = false };
         Grid.SetRowSpan(previewLayer, 2);
-        status.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
-        statusCard = new Border { BorderThickness = new Thickness(1), Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(8, 0, 8, 6),
-            HorizontalAlignment = HorizontalAlignment.Left, MaxWidth = 420, Child = status };
-        statusCard.SetResourceReference(Border.BackgroundProperty, "Panel");
-        statusCard.SetResourceReference(Border.BorderBrushProperty, "Line");
-        pause = ControlButton(controls, "暂停", "pause", TogglePause);
-        pause.SetResourceReference(ForegroundProperty, "Accent");
-        Grid.SetColumn(timeline, 1);
-        controls.Children.Add(timeline);
+
+        // Transport cluster: previous, a filled play control and next.
+        var transport = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 4, 0) };
+        controls.Children.Add(transport);
+        previousEpisode = EpisodeButton(transport, "上一集", "skip-back", EpisodeDirection.Previous, request.CanPlayPrevious);
+        pause = ControlButton(transport, "暂停", "pause", TogglePause);
+        pause.Style = (Style)FindResource("PlayerPlay");
+        pause.IsEnabled = false;
+        nextEpisode = EpisodeButton(transport, "下一集", "skip-forward", EpisodeDirection.Next, request.CanPlayNext);
+        thumbnailPause = ThumbnailButton(pause, PauseThumbnail, TogglePause);
+        TaskbarItemInfo = new TaskbarItemInfo
+        {
+            ThumbButtonInfos = new ThumbButtonInfoCollection
+            {
+                ThumbnailButton(previousEpisode, ThumbnailIcon("skip-back"), () => ChangeEpisode(EpisodeDirection.Previous)),
+                thumbnailPause,
+                ThumbnailButton(nextEpisode, ThumbnailIcon("skip-forward"), () => ChangeEpisode(EpisodeDirection.Next))
+            }
+        };
+
+        // Timeline row: elapsed time, scrubber with chapter marks, total time.
+        timecode.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+        var timelineRow = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 12, 0) };
+        timelineRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        timelineRow.ColumnDefinitions.Add(new ColumnDefinition());
+        timelineRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(timelineRow, 1);
+        controls.Children.Add(timelineRow);
+        timelineRow.Children.Add(timecode);
+        var timelineArea = new Grid();
+        Grid.SetColumn(timelineArea, 1);
+        timelineRow.Children.Add(timelineArea);
+        timelineArea.Children.Add(timeline);
+        timelineArea.Children.Add(chapterMarks);
+        durationLabel.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+        Grid.SetColumn(durationLabel, 2);
+        timelineRow.Children.Add(durationLabel);
         preview = new TimelinePreview(new(request.Lease, request.NativeLibrary), timeline, previewLayer);
         AutomationProperties.SetName(timeline, "播放进度（毫秒）");
         ToolTipService.SetShowOnDisabled(timeline, true);
@@ -141,26 +189,79 @@ internal sealed class PlayerWindow : Window
         {
             if (e.Key is Key.Left or Key.Right or Key.Home or Key.End)
             {
-                Seek(e.Key switch { Key.Home => 0, Key.End => duration, Key.Left => position - 10_000, _ => position + 10_000 });
+                Seek(e.Key switch { Key.Home => 0, Key.End => duration, Key.Left => position - 10_000, _ => position + 10_000 },
+                    osd: true);
                 e.Handled = true;
             }
         };
-        var strip = new StackPanel { Orientation = Orientation.Horizontal };
+        volume = new Slider { Minimum = 0, Maximum = 100, Value = Math.Clamp(request.Volume, 0, 100),
+            Width = 66, TickFrequency = 1, IsSnapToTickEnabled = true, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 4, 0) };
+        AutomationProperties.SetName(volume, "音量");
+        volume.ValueChanged += (_, _) => { mpv?.Set("volume", Format(volume.Value)); UpdateVolumeIcon(); };
+        volume.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) =>
+            ShowOsd(volume.Value <= 0 ? "volume-x" : "volume-2", $"音量 {volume.Value:0}%")), true);
+
+        // Right cluster: volume, then track, chapter, settings and fullscreen menus.
+        var strip = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(strip, 2);
         controls.Children.Add(strip);
-        strip.Children.Add(timecode);
         mute = ControlButton(strip, "静音", "volume-2", ToggleMute);
-        volume = new Slider { Minimum = 0, Maximum = 100, Value = Math.Clamp(request.Volume, 0, 100),
-            Width = 64, TickFrequency = 1, IsSnapToTickEnabled = true, SmallChange = 5,
-            Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(volume, "音量");
-        volume.ValueChanged += (_, _) => mpv?.Set("volume", Format(volume.Value));
         strip.Children.Add(volume);
+        var gap = new Border { Width = 1, Margin = new Thickness(9, 8, 9, 8), Opacity = .85 };
+        gap.SetResourceReference(Border.BackgroundProperty, "Line");
+        strip.Children.Add(gap);
         audio = ControlButton(strip, "音轨", "audio-lines", () => TrackMenu("audio"));
         subtitles = ControlButton(strip, "字幕", "captions", () => TrackMenu("sub"));
         chaptersButton = ControlButton(strip, "章节", "list-video", ChaptersMenu);
         settingsButton = ControlButton(strip, "播放设置", "settings-2", SettingsMenu);
         fullscreenButton = ControlButton(strip, "全屏", "maximize", ToggleFullscreen);
+
+        // Overlay layer: fullscreen title/close pills, transient feedback and segment prompts.
+        var topLayer = new DockPanel { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(14), LastChildFill = false };
+        overlayLayer.Children.Add(topLayer);
+        titleCard = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 7, 16, 7), Visibility = Visibility.Collapsed };
+        titleCard.SetResourceReference(Border.BackgroundProperty, "Panel");
+        titleCard.SetResourceReference(Border.BorderBrushProperty, "LineSoft");
+        var titleText = new TextBlock { Text = request.Title, FontSize = 13, FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center, MaxWidth = 620, TextTrimming = TextTrimming.CharacterEllipsis };
+        titleText.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+        titleCard.Child = titleText;
+        DockPanel.SetDock(titleCard, Dock.Left);
+        topLayer.Children.Add(titleCard);
+        closeButton = Button(topLayer, "停止播放", "x", Close, true);
+        closeButton.Style = (Style)FindResource("PlayerCompact");
+        closeButton.SetResourceReference(BackgroundProperty, "Panel");
+        closeButton.SetResourceReference(BorderBrushProperty, "LineSoft");
+        closeButton.BorderThickness = new Thickness(1);
+        closeButton.Visibility = Visibility.Collapsed;
+        DockPanel.SetDock(closeButton, Dock.Right);
+
+        osdGlyph = new IconGlyph { Width = 16, Height = 16, Margin = new Thickness(0, 0, 9, 0), VerticalAlignment = VerticalAlignment.Center };
+        osdGlyph.SetResourceReference(IconGlyph.ForegroundProperty, "Accent");
+        osdText = new TextBlock { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        osdText.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+        var osdRow = new StackPanel { Orientation = Orientation.Horizontal };
+        osdRow.Children.Add(osdGlyph);
+        osdRow.Children.Add(osdText);
+        osdCard = new Border { CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(1),
+            Padding = new Thickness(13, 8, 16, 8), HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 18),
+            Child = osdRow, Visibility = Visibility.Collapsed };
+        osdCard.SetResourceReference(Border.BackgroundProperty, "Panel");
+        osdCard.SetResourceReference(Border.BorderBrushProperty, "Line");
+        AutomationProperties.SetName(osdCard, "播放提示");
+        overlayLayer.Children.Add(osdCard);
+        osdTimer.Tick += (_, _) => FadeOsd();
+
+        status.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+        statusCard = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(11, 6, 12, 6), Margin = new Thickness(14, 0, 0, 14), MaxWidth = 420,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Child = status };
+        statusCard.SetResourceReference(Border.BackgroundProperty, "Panel");
+        statusCard.SetResourceReference(Border.BorderBrushProperty, "Line");
+        overlayLayer.Children.Add(statusCard);
 
         var cueButtons = new StackPanel { Orientation = Orientation.Horizontal };
         skip = Button(cueButtons, "跳过片段", "skip-forward", DoSkip);
@@ -172,18 +273,20 @@ internal sealed class PlayerWindow : Window
         skip.Margin = undo.Margin = new Thickness(0);
         cue = new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 24, 32),
-            Padding = new Thickness(2), Child = cueButtons, Visibility = Visibility.Collapsed
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 22, 18), Padding = new Thickness(3), CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(1), Child = cueButtons, Visibility = Visibility.Collapsed
         };
         cue.SetResourceReference(Border.BackgroundProperty, "Panel");
-        overlays.Children.Add(cue);
-        overlays.Children.Add(statusCard);
+        cue.SetResourceReference(Border.BorderBrushProperty, "Line");
+        overlayLayer.Children.Add(cue);
+
         Grid.SetRow(chrome, 1);
         panel.Children.Add(chrome);
         panel.Children.Add(previewLayer);
         windowFrame = WindowFrame.Install(this, panel);
         chrome.SizeChanged += (_, e) => windowFrame.Height = Math.Min(windowFrame.MaxHeight, e.NewSize.Height);
-        surface.ClipAround(chrome, cue, statusCard, preview.Card);
+        surface.ClipAround(chrome, cue, statusCard, preview.Card, titleCard, closeButton, osdCard);
         skip.Visibility = undo.Visibility = Visibility.Collapsed;
         PreviewKeyDown += Keys;
         PreviewMouseDown += (_, _) => { keyboardNavigation = false; RevealFullscreenControls(); };
@@ -191,8 +294,10 @@ internal sealed class PlayerWindow : Window
         PreviewMouseWheel += (_, _) => RevealFullscreenControls();
         Deactivated += (_, _) => { cue.Visibility = Visibility.Collapsed; preview.Close(); };
         Activated += (_, _) => { RevealFullscreenControls(); RefreshCue(clock.ElapsedMilliseconds); };
+        SizeChanged += (_, _) => ApplyCompact();
+        timeline.SizeChanged += (_, _) => DrawChapters();
         timer.Tick += (_, _) => Tick();
-        Loaded += (_, _) => { Keyboard.Focus(panel); Open(); };
+        Loaded += (_, _) => { Activate(); Keyboard.Focus(panel); Open(); };
         Closing += CloseGracefully;
         Closed += (_, _) => appearance.Dispose();
         ShowStatus("正在打开媒体…");
@@ -203,6 +308,38 @@ internal sealed class PlayerWindow : Window
         var button = Button(parent, title, icon, action, true);
         button.Style = (Style)FindResource("PlayerCompact");
         return button;
+    }
+
+    private Button EpisodeButton(Panel parent, string title, string icon, EpisodeDirection direction, bool available)
+    {
+        var button = ControlButton(parent, title, icon, () => ChangeEpisode(direction));
+        button.IsEnabled = available;
+        if (!available) button.ToolTip = $"{title}当前不可用";
+        ToolTipService.SetShowOnDisabled(button, true);
+        return button;
+    }
+
+    private static ThumbButtonInfo ThumbnailButton(Button control, DrawingImage icon, Action action)
+    {
+        var button = new ThumbButtonInfo { Description = (string)control.ToolTip, ImageSource = icon };
+        BindingOperations.SetBinding(button, ThumbButtonInfo.IsEnabledProperty,
+            new Binding(nameof(IsEnabled)) { Source = control });
+        button.Click += (_, _) => action();
+        return button;
+    }
+
+    private static DrawingImage ThumbnailIcon(string icon)
+    {
+        var drawing = new DrawingGroup();
+        drawing.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(0, 0, 24, 24))));
+        var pen = new Pen(new SolidColorBrush(Color.FromRgb(52, 112, 192)), 2.4)
+        {
+            StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round
+        };
+        drawing.Children.Add(new GeometryDrawing(null, pen, Geometry.Parse(LucidePaths.Paths[icon])));
+        var image = new DrawingImage(drawing);
+        image.Freeze();
+        return image;
     }
 
     private static Button Button(Panel parent, string title, string icon, Action action, bool only = false)
@@ -332,8 +469,10 @@ internal sealed class PlayerWindow : Window
             }
         }
         if (!draggingTimeline) UpdateTimeline(seekTarget ?? position);
-        Caption(pause, isPaused ? "播放" : "暂停", isPaused ? "play" : "pause");
-        timecode.Text = $"{Time(position)} / {(duration > 0 ? Time(duration) : "—")}";
+        pause.IsEnabled = true;
+        UpdatePauseControls(isPaused);
+        timecode.Text = Time(position);
+        durationLabel.Text = duration > 0 ? Time(duration) : "--:--";
         ShowStatus(state switch { "Buffering" => "正在缓冲…", "Seeking" => "正在定位…", _ => null });
         UpdateSkip(now, state == "Playing" && !resumePending);
         if (fullscreen) UpdateFullscreenControls(now);
@@ -358,6 +497,66 @@ internal sealed class PlayerWindow : Window
         if (IsActive && seekable && duration > 0) preview.Update(value, duration, Time(value));
     }
 
+    private void ApplyCompact()
+    {
+        // Narrow windows keep every command reachable by folding the sliders away.
+        bool narrow = ActualWidth < 880;
+        if (narrow == compact) return;
+        compact = narrow;
+        volume.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        durationLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void DrawChapters()
+    {
+        chapterMarks.Children.Clear();
+        if (duration <= 0) return;
+        double width = timeline.ActualWidth;
+        if (width <= 24) return;
+        foreach (long start in segments.Where(x => x.End <= duration && x.Start > 0).Select(x => x.Start)
+            .Distinct().OrderBy(x => x).Take(240))
+        {
+            var tick = new System.Windows.Shapes.Rectangle { Width = 2, Height = 7, RadiusX = 1, RadiusY = 1 };
+            tick.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "Muted");
+            tick.Opacity = .75;
+            Canvas.SetLeft(tick, 7 + (width - 14) * Math.Clamp(start, 0, duration) / (double)duration - 1);
+            Canvas.SetTop(tick, (chapterMarks.Height - 7) / 2);
+            chapterMarks.Children.Add(tick);
+        }
+    }
+
+    private void ShowOsd(string icon, string text)
+    {
+        osdGlyph.Glyph = icon;
+        osdText.Text = text;
+        osdCard.BeginAnimation(OpacityProperty, null);
+        osdCard.Opacity = 1;
+        osdCard.Visibility = Visibility.Visible;
+        osdTimer.Stop();
+        osdTimer.Start();
+    }
+
+    private void FadeOsd()
+    {
+        osdTimer.Stop();
+        if (!osdCard.IsVisible) return;
+        var fade = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(240));
+        fade.Completed += (_, _) =>
+        {
+            osdCard.BeginAnimation(OpacityProperty, null);
+            osdCard.Visibility = Visibility.Collapsed;
+        };
+        osdCard.BeginAnimation(OpacityProperty, fade);
+    }
+
+    private void UpdateVolumeIcon()
+    {
+        if (mpv is null) return;
+        // Keep the caption owned by ToggleMute so "取消静音" is not overwritten by a level update.
+        string icon = mpv.Flag("mute") || volume.Value <= 0 ? "volume-x" : volume.Value < 45 ? "volume-1" : "volume-2";
+        Icons.SetName(mute, icon);
+    }
+
     private void FileLoaded()
     {
         if (mpv is null) return;
@@ -376,6 +575,7 @@ internal sealed class PlayerWindow : Window
             mpv.QueueCommand("sub-add", subtitle.Address, flags, subtitle.Name, subtitle.Match.Language ?? "und");
         }
         LoadChapterSegments();
+        DrawChapters();
         if (seekable && request.Start > 0 && request.Start < duration)
         {
             resumePending = true;
@@ -477,11 +677,12 @@ internal sealed class PlayerWindow : Window
         RefreshCue(clock.ElapsedMilliseconds);
     }
 
-    private bool Seek(long target, bool update = true)
+    private bool Seek(long target, bool update = true, bool osd = false)
     {
         if (mpv is null || !seekable || finished) return false;
         long actual = Math.Clamp(target, 0, duration);
         if (!mpv.Command("seek", Format(actual / 1000.0), "absolute+exact")) return false;
+        if (osd) ShowOsd(actual < position ? "skip-back" : "skip-forward", Time(actual));
         endBySeek = duration - actual <= 250;
         seekTarget = actual;
         seekStarted = clock.ElapsedMilliseconds;
@@ -505,15 +706,34 @@ internal sealed class PlayerWindow : Window
 
     private void TogglePause()
     {
-        if (mpv is null || !allowPosition || finished) return;
+        if (mpv is null || !allowPosition || finished || closing) return;
         bool paused = !mpv.Flag("pause");
-        if (mpv.Set("pause", paused ? "yes" : "no") && paused)
+        if (!mpv.Set("pause", paused ? "yes" : "no")) return;
+        UpdatePauseControls(paused);
+        if (paused)
         {
             watch.Interrupt();
             lastNatural = -1;
             state = "Paused";
             Emit(true);
         }
+        ShowOsd(paused ? "pause" : "play", paused ? "已暂停" : "播放");
+    }
+
+    private void UpdatePauseControls(bool paused)
+    {
+        string caption = paused ? "播放" : "暂停";
+        if (Equals(pause.Content, caption)) return;
+        Caption(pause, caption, paused ? "play" : "pause");
+        thumbnailPause.Description = caption;
+        thumbnailPause.ImageSource = paused ? PlayThumbnail : PauseThumbnail;
+    }
+
+    private void ChangeEpisode(EpisodeDirection direction)
+    {
+        if (closing || !(direction == EpisodeDirection.Previous ? previousEpisode : nextEpisode).IsEnabled) return;
+        episodeChange = direction;
+        Close();
     }
 
     private void TrackMenu(string type)
@@ -574,7 +794,7 @@ internal sealed class PlayerWindow : Window
         Add(menu, "停止播放", Close);
         menu.Items.Add(new Separator());
         foreach (double speed in new[] { .5, .75, 1, 1.25, 1.5, 1.75, 2 })
-            Add(menu, $"{speed:0.##}×", () => mpv?.Set("speed", Format(speed)));
+            Add(menu, $"{speed:0.##}×", () => { mpv?.Set("speed", Format(speed)); ShowOsd("activity", $"速度 {speed:0.##}×"); });
         menu.Items.Add(new Separator());
         var showPrompt = Add(menu, "显示片头片尾跳过按钮", () => SetSkipPrompt(!showSkipButton, true));
         showPrompt.IsCheckable = true;
@@ -608,6 +828,7 @@ internal sealed class PlayerWindow : Window
     {
         segments.RemoveAll(x => x.Id == segment.Id);
         segments.Add(segment);
+        DrawChapters();
         Emit(false, segment);
     }
 
@@ -632,13 +853,15 @@ internal sealed class PlayerWindow : Window
         if (e.OriginalSource == timeline && e.Key is Key.Left or Key.Right) return;
         switch (e.Key)
         {
+            case Key.Space when e.OriginalSource == previousEpisode || e.OriginalSource == nextEpisode:
+                return;
             case Key.Space:
                 if (!e.IsRepeat) TogglePause();
                 break;
             case Key.Left: Seek(position - 10_000); break;
             case Key.Right: Seek(position + 10_000); break;
-            case Key.Up: volume.Value += 5; break;
-            case Key.Down: volume.Value -= 5; break;
+            case Key.Up: volume.Value = Math.Min(100, volume.Value + 5); ShowOsd("volume-2", $"音量 {volume.Value:0}%"); break;
+            case Key.Down: volume.Value = Math.Max(0, volume.Value - 5); ShowOsd(volume.Value <= 0 ? "volume-x" : "volume-1", $"音量 {volume.Value:0}%"); break;
             case Key.F: ToggleFullscreen(); break;
             case Key.Escape when fullscreen: ToggleFullscreen(); break;
             case Key.M: ToggleMute(); break;
@@ -654,6 +877,7 @@ internal sealed class PlayerWindow : Window
     private void ToggleFullscreen()
     {
         fullscreen = !fullscreen;
+        titleCard.Visibility = closeButton.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
         Caption(fullscreenButton, fullscreen ? "退出全屏" : "全屏", fullscreen ? "minimize" : "maximize");
         // In fullscreen the video spans the bar's row, so visibility only changes its clipped region.
         Grid.SetRowSpan(video, fullscreen ? 2 : 1);
@@ -678,8 +902,9 @@ internal sealed class PlayerWindow : Window
     {
         if (mpv == null) return;
         bool muted = !mpv.Flag("mute");
-        if (mpv.Set("mute", muted ? "yes" : "no"))
-            Caption(mute, muted ? "取消静音" : "静音", muted ? "volume-x" : "volume-2");
+        if (!mpv.Set("mute", muted ? "yes" : "no")) return;
+        Caption(mute, muted ? "取消静音" : "静音", muted ? "volume-x" : volume.Value < 45 ? "volume-1" : "volume-2");
+        ShowOsd(muted ? "volume-x" : volume.Value < 45 ? "volume-1" : "volume-2", muted ? "静音" : $"音量 {volume.Value:0}%");
     }
 
     private void ShowMenu(ContextMenu menu, FrameworkElement anchor)
@@ -715,7 +940,14 @@ internal sealed class PlayerWindow : Window
         }
         bool keepVisible = state != "Playing" || (keyboardNavigation && chrome.IsKeyboardFocusWithin) ||
             chrome.IsMouseCaptureWithin || draggingTimeline || currentMenu?.IsOpen == true || now - lastInteraction < 3000;
-        chrome.Visibility = keepVisible || ScreenReaderActive(now) ? Visibility.Visible : Visibility.Hidden;
+        bool shown = keepVisible || ScreenReaderActive(now);
+        chrome.Visibility = shown ? Visibility.Visible : Visibility.Hidden;
+        if (fullscreen)
+        {
+            var pill = shown ? Visibility.Visible : Visibility.Collapsed;
+            titleCard.Visibility = pill;
+            closeButton.Visibility = pill;
+        }
     }
 
     private bool ScreenReaderActive(long now)
@@ -752,6 +984,7 @@ internal sealed class PlayerWindow : Window
     private void Failed(string message)
     {
         finished = true;
+        pause.IsEnabled = false;
         preview.Close();
         cue.Visibility = Visibility.Collapsed;
         state = "Error";
@@ -764,7 +997,8 @@ internal sealed class PlayerWindow : Window
     private void Emit(bool save, Segment? segment = null, string? detail = null, bool? showSkip = null)
     {
         var update = new PlayerUpdate(request.Session, ++sequence, state, position, duration, played,
-            watch.Completed, save && seekTarget is null && !resumePending, segment, detail, showSkip, (int)volume.Value);
+            watch.Completed, save && seekTarget is null && !resumePending, segment, detail, showSkip, (int)volume.Value,
+            episodeChange);
         latestUpdate = SendAsync(update);
     }
 
@@ -778,18 +1012,24 @@ internal sealed class PlayerWindow : Window
 
     private async void CloseGracefully(object? sender, CancelEventArgs e)
     {
+        e.Cancel = true;
         if (closing) return;
         closing = true;
-        e.Cancel = true;
+        WindowFrame.AllowForeground(request.DesktopProcessId);
+        pause.IsEnabled = previousEpisode.IsEnabled = nextEpisode.IsEnabled = false;
         preview.Close();
         cue.Visibility = Visibility.Collapsed;
         timer.Stop();
-        if (!finished) { state = "Stopped"; Emit(true); }
+        if (!finished || episodeChange.HasValue) { state = "Stopped"; Emit(!finished); }
         await latestUpdate;
         surface.StopObservingVideoWindow();
         mpv?.Dispose();
         mpv = null;
-        await Dispatcher.InvokeAsync(Close);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            Closing -= CloseGracefully;
+            Close();
+        });
     }
 
     private static string Format(double value) => value.ToString(CultureInfo.InvariantCulture);

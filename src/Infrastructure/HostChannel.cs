@@ -69,6 +69,7 @@ public sealed class ChildHost : IAsyncDisposable
     private readonly SafeFileHandle job;
     private int disposed;
     public HostChannel Channel { get; }
+    public int ProcessId => process.Id;
 
     private ChildHost(Process process, SafeFileHandle job, HostChannel channel) =>
         (this.process, this.job, Channel) = (process, job, channel);
@@ -82,6 +83,7 @@ public sealed class ChildHost : IAsyncDisposable
         var channel = new HostChannel(pipe);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        string hostName = role == "SourceHost" ? "媒体源宿主" : "播放宿主";
         Process? child = null;
         SafeFileHandle? job = null;
         try
@@ -104,14 +106,23 @@ public sealed class ChildHost : IAsyncDisposable
                 throw new IOException("无法创建宿主作业。");
             child = Process.Start(info) ?? throw new IOException("无法启动宿主。");
             if (!AssignProcessToJobObject(job, child.SafeHandle)) throw new IOException("无法绑定宿主生命周期。");
-            await pipe.WaitForConnectionAsync(timeout.Token).ConfigureAwait(false);
+            Task connected = pipe.WaitForConnectionAsync(timeout.Token);
+            Task exited = child.WaitForExitAsync(timeout.Token);
+            await Task.WhenAny(connected, exited).ConfigureAwait(false);
+            if (exited.IsCompletedSuccessfully && !connected.IsCompletedSuccessfully)
+            {
+                ct.ThrowIfCancellationRequested();
+                string runtime = role == "SourceHost" ? ".NET 10 ASP.NET Core Runtime (x64)" : ".NET 10 Desktop Runtime (x64)";
+                throw new IOException($"{hostName}在连接前退出（退出码 0x{child.ExitCode:X8}）。请检查程序文件及 {runtime}。");
+            }
+            await connected.ConfigureAwait(false);
             var frame = await channel.ReadAsync(timeout.Token).ConfigureAwait(false);
             var hello = HostChannel.Payload<HostHello>(frame);
             if (frame.Type != "hello" || hello.Version != 1 || hello.Role != role || hello.Nonce != nonce)
                 throw new IOException("宿主身份或协议版本无效。");
             return new(child, job, channel);
         }
-        catch
+        catch (Exception error)
         {
             job?.Dispose();
             if (child != null)
@@ -120,8 +131,11 @@ public sealed class ChildHost : IAsyncDisposable
                 child.Dispose();
             }
             await channel.DisposeAsync().ConfigureAwait(false);
+            if (error is OperationCanceledException && !ct.IsCancellationRequested)
+                throw new IOException($"{hostName}启动超时。", error);
             throw;
         }
+        finally { await timeout.CancelAsync().ConfigureAwait(false); }
     }
 
     public async ValueTask DisposeAsync()

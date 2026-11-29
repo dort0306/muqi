@@ -95,6 +95,14 @@ internal sealed class WindowFrame : Border
         return caption;
     }
 
+    public static void AllowForeground(int processId)
+    {
+        if (processId > 0) AllowSetForegroundWindow(processId);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
     public void SetCaptionVisible(bool visible)
     {
         Visibility = visible ? Visibility.Visible : Visibility.Collapsed;

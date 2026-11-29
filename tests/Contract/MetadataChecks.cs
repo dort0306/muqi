@@ -27,6 +27,9 @@ internal static class MetadataChecks
             using (var sqlite = new Sqlite(path))
             {
                 sqlite.Execute("DROP TABLE AssetMetadata");
+                sqlite.Execute("DROP TABLE SeasonMetadata");
+                sqlite.Execute("DROP TABLE ExcludedPath");
+                sqlite.Execute("ALTER TABLE Asset DROP COLUMN path_key");
                 sqlite.Execute("PRAGMA user_version=1");
             }
             using (var store = new LibraryStore(path))
@@ -60,7 +63,7 @@ internal static class MetadataChecks
                 store.Correct(found, "锁定标题", "私人备注", candidate.Id);
                 Check(store.SaveScrapedMetadata(found, candidate with { Title = "提供方新标题" }), "Locked match can refresh details");
                 var updated = store.Assets().Single();
-                Check(updated.Title == "锁定标题" && updated.Overview == "私人备注" &&
+                Check(updated.Title == "锁定标题" && updated.Overview == "私人备注" && updated.HasLocalOverview &&
                     updated.Details?.PosterKey == pictures.PosterKey, "Locked text and cached art are preserved");
                 store.Correct(updated, "其他影片", null, 123);
                 store.SaveArtwork(updated, candidate.Id, pictures);
@@ -101,21 +104,87 @@ internal static class MetadataChecks
                 reopened.BrowseEpisodes(cover.Key, 1, 0, 8).Assets.Select(x => x.Parsed.Episodes[0]).SequenceEqual([1, 2]) &&
                 reopened.BrowseEpisodes(cover.Key, 2, 0, 8).Assets.Single().Parsed.Season == 2,
                 "Season selection retains numeric order, includes unmatched episodes and separates same-title releases");
+            var adjacent = EpisodeOrder.Adjacent(episode, reopened.SeriesEpisodes(episode));
+            Check(adjacent.Previous?.Name == "Example Show.S01E01.mp4" && adjacent.Next?.Name == "Example Show.S02E01.mp4",
+                "Episode navigation shares library series identity and crosses consecutive seasons");
         }
         finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
     }
 
     private static void Check(bool passed, string step) { if (!passed) throw new IOException(step); }
 
+    public static async Task SeasonsAsync()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "muqi-season-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(dir, "library.db");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            using (var initial = new LibraryStore(path)) { }
+            using (var sqlite = new Sqlite(path))
+            {
+                sqlite.Execute("DROP TABLE SeasonMetadata");
+                sqlite.Execute("PRAGMA user_version=3");
+            }
+
+            using var api = new ApiFixture();
+            using var client = new TmdbClient(api, () => "contract-token");
+            using var imageHost = new ImageFixture();
+            using var artwork = new ArtworkCache(Path.Combine(dir, "artwork"), imageHost);
+            var ct = timeout.Token;
+            using (var store = new LibraryStore(path))
+            {
+                Check(Directory.GetFiles(dir, "library.db.schema3-*.bak").Length == 1, "Schema 3 backup exists");
+                var first = await client.SeasonDetailAsync(42, 1, ct) ?? throw new IOException("Missing season one");
+                var second = await client.SeasonDetailAsync(42, 2, ct) ?? throw new IOException("Missing season two");
+                Check(first.Overview == "第一季简介" && first.PosterPath == "/poster.jpg", "Localized text and English poster fallback");
+                Check(second.Overview == "Season two synopsis" && second.PosterPath == "/season2.jpg", "English text preserves localized poster");
+                store.SaveSeason(42, 1, first);
+                store.SaveSeason(42, 2, second);
+                var key = await client.FetchSeasonPosterAsync(first.PosterPath!, artwork, ct);
+                Check(key is { Length: 64 } && imageHost.Fetched == 1, "Season poster uses the shared artwork cache");
+                store.SaveSeasonPoster(42, 1, first.PosterPath!, key!);
+                store.SaveSeasonPoster(42, 1, second.PosterPath!, "stale");
+
+                Check((await client.SeasonDetailAsync(42, 0, ct))?.Overview == "特别篇", "Season zero resolves");
+                int before = api.SeasonRequests;
+                Check(await client.SeasonDetailAsync(42, -1, ct) == null && api.SeasonRequests == before, "Unknown season sends no request");
+                Check(await client.SeasonDetailAsync(42, 8, ct) == null && await client.SeasonDetailAsync(42, 8, ct) == null &&
+                    api.SeasonRequests == before + 1, "Missing season response is cached");
+                store.SaveSeason(42, 8, null);
+                await client.SeasonDetailAsync(42, 1, ct);
+                Check(api.SeasonRequests == before + 1, "Reusing a season sends no new request");
+                await client.SeasonDetailAsync(42, 1, ct, force: true);
+                Check(api.SeasonRequests == before + 3, "Forced season refresh bypasses both language entries");
+            }
+
+            using var reopened = new LibraryStore(path);
+            Check(reopened.GetSeason(42, 1)?.Details is { Overview: "第一季简介", PosterKey.Length: 64 }, "Season one survives reopening");
+            Check(reopened.GetSeason(42, 2)?.Details is { Overview: "Season two synopsis", PosterKey: null }, "Season two remains separate");
+            Check(reopened.GetSeason(42, 8) is { Details: null } && reopened.GetSeason(43, 1) == null, "A negative cache entry differs from a miss");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     private sealed class ApiFixture : HttpMessageHandler
     {
+        public int SeasonRequests { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var uri = request.RequestUri!;
             Check(uri.Host == "api.themoviedb.org" && request.Headers.Authorization?.Parameter == "contract-token", "API authorization");
             Check(!uri.Query.Contains("storage", StringComparison.Ordinal), "No source path reaches TMDB");
-            string json = uri.AbsolutePath switch
+            string route = uri.AbsolutePath;
+            bool zh = uri.Query.Contains("zh-CN", StringComparison.Ordinal);
+            if (route.StartsWith("/3/tv/42/season/", StringComparison.Ordinal)) SeasonRequests++;
+            if (route == "/3/tv/42/season/8") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            string json = route switch
             {
+                "/3/tv/42/season/0" => """{"season_number":0,"overview":"特别篇","poster_path":"/poster.jpg"}""",
+                "/3/tv/42/season/1" when zh => """{"season_number":1,"overview":"第一季简介"}""",
+                "/3/tv/42/season/1" => """{"season_number":1,"overview":"English season one","poster_path":"/poster.jpg"}""",
+                "/3/tv/42/season/2" when zh => """{"season_number":2,"overview":" ","poster_path":"/season2.jpg"}""",
+                "/3/tv/42/season/2" => """{"season_number":2,"overview":"Season two synopsis","poster_path":"/alternate.jpg"}""",
                 "/3/search/movie" => """{"results":[{"id":42,"title":"测试电影","original_title":"Film Title","release_date":"2024-01-12"}]}""",
                 "/3/movie/42" when uri.Query.Contains("zh-CN", StringComparison.Ordinal) => """
                     {"id":42,"title":"测试电影","original_title":"Original Title","release_date":"2024-01-12",

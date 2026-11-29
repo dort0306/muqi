@@ -10,13 +10,15 @@ public sealed record SubtitleFile(string Address, string Name, SubtitleMatch Mat
 public sealed record ProbeResult(bool Readable, bool? Seekable, string? Sample);
 [JsonConverter(typeof(JsonStringEnumConverter<ThemePreference>))]
 public enum ThemePreference { Dark, Light, System }
+public enum EpisodeDirection { Previous, Next }
 public sealed record PlayerRequest(string Session, MediaLease Lease, string Title, long Start,
     Segment[] Segments, bool AutoIntro, bool AutoCredits, string? NativeLibrary, bool ShowSkipButton = true, int Volume = 75,
-    ThemePreference Theme = ThemePreference.Dark);
+    ThemePreference Theme = ThemePreference.Dark, bool CanPlayPrevious = false, bool CanPlayNext = false,
+    int DesktopProcessId = 0);
 public sealed record ThumbnailRequest(MediaLease Lease, string? NativeLibrary);
 public sealed record PlayerUpdate(string Session, long Seq, string State, long Position, long Duration,
     bool Played, bool Watched, bool Save, Segment? Segment = null, string? Detail = null, bool? ShowSkipButton = null,
-    int? Volume = null);
+    int? Volume = null, EpisodeDirection? EpisodeChange = null);
 public sealed record HostHello(int Version, string Role, string Nonce);
 public sealed record Frame(string Type, System.Text.Json.JsonElement Data);
 public sealed record MetadataCandidate(int Id, string Title, string Original, int? Year, string? Overview,

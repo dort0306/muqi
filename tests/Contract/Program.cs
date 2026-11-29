@@ -9,13 +9,18 @@ using Muqi.SourceHost;
 var tests = new List<(string Name, Func<Task> Run)>
 {
     ("MAT-01/02 AC05 filename parsing", () => { Naming(); return Task.CompletedTask; }),
+    ("PLY-06 AC08 adjacent episodes", () => { AdjacentEpisodes(); return Task.CompletedTask; }),
     ("RES-04/06 AC06/10 watch tracking", () => { Watch(); return Task.CompletedTask; }),
     ("DAT-03 SCN-04 RES-03 SKP-01 AC04/06/07/09 SQLite", () => { Persistence(); return Task.CompletedTask; }),
+    ("SCN-02/07 AC01/04 persistent media exclusions", () => { Exclusions(); return Task.CompletedTask; }),
     ("SRC-07 SEC-05 AC03/13 paths", () => { Paths(); return Task.CompletedTask; }),
     ("SRC-06/08 AC03 WebDAV statuses and probe", DavParsing),
     ("API-05 SEC-01 AC03/13 100 broker byte ranges", Broker),
-    ("API-01/02/08 AC01 source host process", SourceProcess),
+    ("SRC-02 API-08 AC01 source host startup failure", SourceStartupFailure),
+    ("SRC-02 API-01/02/08 AC01 source host process", SourceProcess),
     ("MET-01/03/05/06 DAT-06 AC11/16 metadata, artwork and migration", MetadataChecks.RunAsync),
+    ("MET-01/05/06 AC11 season metadata, artwork and offline cache", MetadataChecks.SeasonsAsync),
+    ("MET-01/06 AC11 Rotten Tomatoes matching and cache", RottenRatingsChecks.RunAsync),
     ("SEC-03 AC03/11 system proxy routing", ProxyChecks.RunAsync),
     ("PLY-05/07 SKP-04/06 AC08/09 subtitle discovery and timed prompt", SubtitleChecks.RunAsync)
 };
@@ -23,6 +28,8 @@ string? native = Environment.GetEnvironmentVariable("MUQI_TEST_MPV_DLL");
 string? video = Environment.GetEnvironmentVariable("MUQI_TEST_VIDEO");
 if (native is { Length: > 0 } && video is { Length: > 0 })
     tests.Add(("PLY-01/08 AC01/03/06 actual libmpv local and broker playback", () => NativePlayer(native, video)));
+if (Environment.GetEnvironmentVariable("MUQI_TEST_ROTTEN") == "1")
+    tests.Add(("MET-01 AC11 live Rotten Tomatoes public search", RottenRatingsChecks.LiveAsync));
 
 int failed = 0;
 foreach (var (name, run) in tests)
@@ -64,6 +71,28 @@ static void Naming()
     Equal("Film", Names.Parse("Film.Directors.Cut.2020.mkv", LibraryKind.Movie).Title);
     Equal(false, Names.IsVideo("Film.sample.mp4"));
     Equal(1d, Matching.Similarity("Ｍｙ Ｆｉｌｍ", "my.film"));
+}
+
+static void AdjacentEpisodes()
+{
+    static Asset Episode(string name) => new(name, "source", name, name, "v1", 100, 0, null, false, Names.Parse(name, LibraryKind.Tv));
+
+    var first = Episode("Show.S01E01.mkv");
+    var combined = Episode("Show.S01E02-E03.mkv");
+    var last = Episode("Show.S01E04.mkv");
+    var nextSeason = Episode("Show.S02E01.mkv");
+    var special = Episode("Show.S00E01.mkv");
+    Asset[] series = [first, combined, last, special, nextSeason];
+    Equal<(Asset?, Asset?)>((null, combined), EpisodeOrder.Adjacent(first, series));
+    Equal<(Asset?, Asset?)>((first, last), EpisodeOrder.Adjacent(combined, series));
+    Equal<(Asset?, Asset?)>((combined, nextSeason), EpisodeOrder.Adjacent(last, series));
+    Equal<(Asset?, Asset?)>((last, null), EpisodeOrder.Adjacent(nextSeason, series));
+    Equal<(Asset?, Asset?)>((null, null), EpisodeOrder.Adjacent(special, series));
+    Equal<(Asset?, Asset?)>((null, null), EpisodeOrder.Adjacent(first, [last, nextSeason]));
+    Equal<(Asset?, Asset?)>((first, null), EpisodeOrder.Adjacent(combined, [first, last with { Missing = true }, nextSeason]));
+    Equal<(Asset?, Asset?)>((null, null), EpisodeOrder.Adjacent(nextSeason, [last with { Placeholder = true }, combined]));
+    var movie = first with { Parsed = Names.Parse("Movie (2020).mkv", LibraryKind.Movie) };
+    Equal<(Asset?, Asset?)>((null, null), EpisodeOrder.Adjacent(movie, series));
 }
 
 static void Watch()
@@ -153,6 +182,91 @@ static void Persistence()
         }
         using var backup = new LibraryStore(Path.Combine(dir, "backup.db"));
         Equal("锁定标题", backup.Assets().Single().Title);
+    }
+    finally { Directory.Delete(dir, true); }
+}
+
+static void Exclusions()
+{
+    string dir = Scratch();
+    try
+    {
+        string path = Path.Combine(dir, "library.db");
+        var clock = new AdjustableClock();
+        var source = new MediaSource("shows", SourceKind.Local, LibraryKind.Tv, "剧集", dir, MetadataEnabled: true);
+        var other = new MediaSource("smb", SourceKind.Smb, LibraryKind.Tv, "共享", @"\\server\share");
+        var dav = Dav();
+        var extra = new MediaEntry(@"BD\Émission S01E01.mkv", "Émission S01E01.mkv", 100, 1, "extra", null);
+        var episode = extra with { Path = @"BD\Émission S01E02.mkv", Name = "Émission S01E02.mkv", StableId = "episode" };
+        var remote = new MediaEntry("BD/Trailer%23PV.mkv", "Trailer#PV.mkv", 100, 1, null, "\"v1\"");
+        using (var store = new LibraryStore(path, clock))
+        {
+            store.SaveSource(source);
+            store.SaveSource(other);
+            store.SaveSource(dav);
+            store.Index(source, "initial", new("BD", [extra, episode], true));
+            store.Index(other, "initial", new("BD", [extra], true));
+            store.Index(dav, "initial", new("BD", [remote], true));
+            var asset = store.Assets(extra.Name, "文件", source.Id).Single();
+            store.BeginPlayback(asset, "extra-session");
+            Equal(true, store.SavePlayback(asset, new("extra-session", 1, "Paused", 60_000, 200_000, true, false, true)));
+        }
+        using (var sqlite = new Sqlite(path))
+        {
+            sqlite.Execute("DROP TABLE SeasonMetadata");
+            sqlite.Execute("DROP TABLE ExcludedPath");
+            sqlite.Execute("ALTER TABLE Asset DROP COLUMN path_key");
+            sqlite.Execute("PRAGMA user_version=2");
+        }
+
+        string assetId;
+        using (var store = new LibraryStore(path, clock))
+        {
+            Equal(1, Directory.GetFiles(dir, "library.db.schema2-*.bak").Length);
+            var asset = store.Assets(extra.Name, "文件", source.Id).Single();
+            assetId = asset.Id;
+            var remaining = store.Assets(episode.Name, "文件", source.Id).Single();
+            string series = store.SeriesKey(asset.Id)!;
+            Equal(2, store.BrowseEpisodes(series, 1, 0, 48).Count);
+            Equal(asset.Id, store.Assets("", "首页推荐", source.Id).Single().Id);
+            Equal(true, store.ExcludeFile(asset));
+            Equal(true, store.ExcludeFile(asset));
+            Equal(true, store.IsExcluded(source, "bd/émission s01e01.MKV"));
+            Equal(false, store.IsExcluded(other, extra.Path));
+            Equal(1, store.Assets(extra.Name, "文件").Count);
+            Equal(0, store.Assets("", "继续观看").Count);
+            Equal(remaining.Id, store.Assets("", "联网资料", source.Id).Single().Id);
+            Equal(remaining.Id, store.Assets("", "首页推荐", source.Id).Single().Id);
+            var cover = store.BrowseSeries("", 0, 48).Covers.Single(x => x.Key == series);
+            Equal(1, cover.FileCount);
+            Equal(remaining.Id, cover.Asset.Id);
+            Equal(0, store.SeriesEpisodes(remaining).Count);
+            Equal(remaining.Id, store.BrowseEpisodes(series, 1, 0, 48).Assets.Single().Id);
+            Equal(true, store.ExcludeFile(store.Assets("", "文件", dav.Id).Single()));
+        }
+
+        using (var store = new LibraryStore(path, clock))
+        {
+            Equal(2, store.ExcludedFiles().Count);
+            foreach (string run in new[] { "before", "after" })
+            {
+                store.BeginScan(source.Id, run);
+                Equal(1, store.Index(source, run, new("BD", [extra, episode], true)));
+                store.EndScan(source.Id, run, "Completed", ["BD"]);
+                clock.Advance(TimeSpan.FromDays(2));
+            }
+            Equal(0, store.Browse(extra.Name, "继续观看", 0, 48).Count);
+            Equal(true, store.IsExcluded(dav, remote.Path));
+            Equal(false, store.IsExcluded(dav, "BD/trailer%23PV.mkv"));
+            store.RestoreFile(store.ExcludedFiles().Single(x => x.SourceId == source.Id));
+            var restored = store.Assets(extra.Name, "文件", source.Id).Single();
+            Equal(assetId, restored.Id);
+            Equal(false, restored.Missing);
+            Equal(60_000L, store.GetProgress(restored)!.Position);
+            Equal(1, store.Assets("", "继续观看").Count);
+            store.RestoreFile(store.ExcludedFiles().Single());
+            Equal(1, store.Assets("", "文件", dav.Id).Count);
+        }
     }
     finally { Directory.Delete(dir, true); }
 }
@@ -271,6 +385,28 @@ static async Task Broker()
     }
 }
 
+static async Task SourceStartupFailure()
+{
+    const string rootVariable = "DOTNET_ROOT_X64";
+    string? original = Environment.GetEnvironmentVariable(rootVariable);
+    string emptyRuntime = Scratch();
+    try
+    {
+        Environment.SetEnvironmentVariable(rootVariable, emptyRuntime);
+        await using var child = await ChildHost.StartAsync("SourceHost", CancellationToken.None);
+        throw new InvalidOperationException("SourceHost unexpectedly started without a runtime.");
+    }
+    catch (IOException error) when (error.Message.Contains("在连接前退出", StringComparison.Ordinal))
+    {
+        Equal(true, error.Message.Contains("ASP.NET Core Runtime", StringComparison.Ordinal));
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable(rootVariable, original);
+        Directory.Delete(emptyRuntime);
+    }
+}
+
 static async Task SourceProcess()
 {
     string dir = Scratch();
@@ -283,6 +419,13 @@ static async Task SourceProcess()
         File.WriteAllBytes(Path.Combine(dir, "sample.mp4"), [1]);
         var source = new MediaSource("local", SourceKind.Local, LibraryKind.Movie, "测试", dir);
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using (var probeHost = await ChildHost.StartAsync("SourceHost", stop.Token))
+        {
+            await probeHost.Channel.SendAsync("source", new SourceRequest(source, "probe"), stop.Token);
+            var probe = await probeHost.Channel.ReadAsync(stop.Token);
+            Equal("probe", probe.Type);
+            Equal(new ProbeResult(true, true, "电影 (2020).mp4"), HostChannel.Payload<ProbeResult>(probe));
+        }
         await using var child = await ChildHost.StartAsync("SourceHost", stop.Token);
         await child.Channel.SendAsync("source", new SourceRequest(source, "scan"), stop.Token);
         var frame = await child.Channel.ReadAsync(stop.Token);

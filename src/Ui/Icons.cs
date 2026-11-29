@@ -12,13 +12,17 @@ public static class Icons
         typeof(Icons), new PropertyMetadata(null, AppearanceChanged));
     public static readonly DependencyProperty OnlyProperty = DependencyProperty.RegisterAttached("Only", typeof(bool),
         typeof(Icons), new PropertyMetadata(false, AppearanceChanged));
+    public static readonly DependencyProperty FilledProperty = DependencyProperty.RegisterAttached("Filled", typeof(bool),
+        typeof(Icons), new PropertyMetadata(false, AppearanceChanged));
 
-    private static readonly Dictionary<(string, bool), DataTemplate> Templates = [];
+    private static readonly Dictionary<(string Name, bool Only, bool Filled), DataTemplate> Templates = [];
 
     public static string? GetName(DependencyObject target) => (string?)target.GetValue(NameProperty);
     public static void SetName(DependencyObject target, string? value) => target.SetValue(NameProperty, value);
     public static bool GetOnly(DependencyObject target) => (bool)target.GetValue(OnlyProperty);
     public static void SetOnly(DependencyObject target, bool value) => target.SetValue(OnlyProperty, value);
+    public static bool GetFilled(DependencyObject target) => (bool)target.GetValue(FilledProperty);
+    public static void SetFilled(DependencyObject target, bool value) => target.SetValue(FilledProperty, value);
 
     private static void AppearanceChanged(DependencyObject element, DependencyPropertyChangedEventArgs _)
     {
@@ -30,7 +34,8 @@ public static class Icons
         }
 
         bool only = GetOnly(button);
-        var key = (name, only);
+        bool filled = GetFilled(button);
+        var key = (name, only, filled);
         if (!Templates.TryGetValue(key, out var template))
         {
             var geometry = Geometry.Parse(path);
@@ -47,7 +52,7 @@ public static class Icons
             canvas.SetValue(FrameworkElement.HeightProperty, 24d);
             var glyph = new FrameworkElementFactory(typeof(Glyph));
             glyph.SetValue(Glyph.DataProperty, geometry);
-            glyph.SetBinding(Glyph.StrokeProperty, new Binding("Foreground")
+            glyph.SetBinding(filled ? Glyph.FillProperty : Glyph.StrokeProperty, new Binding(nameof(Button.Foreground))
                 { RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1) });
             glyph.SetValue(Glyph.StrokeThicknessProperty, 2d);
             glyph.SetValue(Glyph.StrokeStartLineCapProperty, PenLineCap.Round);

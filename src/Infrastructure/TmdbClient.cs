@@ -109,19 +109,61 @@ public sealed class TmdbClient : IDisposable
         return detail with { Details = fields };
     }
 
+    public async Task<SeasonDetails?> SeasonDetailAsync(int id, int season, CancellationToken ct, bool force = false)
+    {
+        if (id <= 0 || season < 0) return null;
+        string path = $"tv/{id}/season/{season}";
+        var data = await GetAsync(path, "zh-CN", ct, force);
+        if (data.ValueKind == JsonValueKind.Undefined) return null;
+        if (Integer(data, "season_number") != season) throw new IOException("TMDB 返回的季信息不匹配。");
+        var result = ReadSeason(data);
+        if (result.Overview != null && result.PosterPath != null) return result;
+        try
+        {
+            var english = await GetAsync(path, "en-US", ct, force);
+            if (Integer(english, "season_number") == season)
+            {
+                var fallback = ReadSeason(english);
+                result = new(result.Overview ?? fallback.Overview, result.PosterPath ?? fallback.PosterPath);
+            }
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or JsonException ||
+            error is OperationCanceledException && !ct.IsCancellationRequested) { }
+        return result;
+
+        static SeasonDetails ReadSeason(JsonElement item)
+        {
+            string? overview = Get(item, "overview");
+            string? poster = Get(item, "poster_path");
+            return new(string.IsNullOrWhiteSpace(overview) ? null : overview,
+                ArtworkCache.ValidProviderPath(poster) ? poster : null);
+        }
+    }
+
     public async Task<MediaDetails> FetchArtworkAsync(MediaDetails details, ArtworkCache artwork, CancellationToken ct)
     {
-        if (details.PosterPath == null && details.BackdropPath == null) return details;
+        var (poster, backdrop) = await FetchImagesAsync(details.PosterPath, details.BackdropPath, artwork, ct);
+        return details with { PosterKey = poster ?? details.PosterKey, BackdropKey = backdrop ?? details.BackdropKey };
+    }
+
+    public async Task<string?> FetchSeasonPosterAsync(string path, ArtworkCache artwork, CancellationToken ct)
+    {
+        var (poster, _) = await FetchImagesAsync(path, null, artwork, ct);
+        return poster;
+    }
+
+    private async Task<(string? Poster, string? Backdrop)> FetchImagesAsync(string? posterPath, string? backdropPath,
+        ArtworkCache artwork, CancellationToken ct)
+    {
+        if (posterPath == null && backdropPath == null) return (null, null);
         var configuration = await GetAsync("configuration", "zh-CN", ct);
         var images = Child(configuration, "images");
         if (Get(images, "secure_base_url") is not { } origin ||
             !Uri.TryCreate(origin, UriKind.Absolute, out var root) ||
-            root.AbsoluteUri != "https://image.tmdb.org/t/p/") return details;
+            root.AbsoluteUri != "https://image.tmdb.org/t/p/") return (null, null);
         string? posterSize = ImageSize(images, "poster_sizes", 500);
         string? backdropSize = ImageSize(images, "backdrop_sizes", 780);
-        string? poster = await Fetch(details.PosterPath, posterSize);
-        string? backdrop = await Fetch(details.BackdropPath, backdropSize);
-        return details with { PosterKey = poster ?? details.PosterKey, BackdropKey = backdrop ?? details.BackdropKey };
+        return (await Fetch(posterPath, posterSize), await Fetch(backdropPath, backdropSize));
 
         Task<string?> Fetch(string? path, string? size) => size != null && ArtworkCache.ValidProviderPath(path)
             ? artwork.FetchAsync(new Uri(root, size + path), ct)
@@ -133,14 +175,14 @@ public sealed class TmdbClient : IDisposable
             .Where(x => x.Length is >= 2 and <= 5 && x[0] == 'w' && x[1] != '0' && x.AsSpan(1).ToString().All(char.IsAsciiDigit))
             .OrderBy(x => Math.Abs(int.Parse(x[1..], System.Globalization.CultureInfo.InvariantCulture) - target)).FirstOrDefault();
 
-    private async Task<JsonElement> GetAsync(string path, string locale, CancellationToken ct)
+    private async Task<JsonElement> GetAsync(string path, string locale, CancellationToken ct, bool force = false)
     {
         string relative = path + (path.Contains('?') ? "&" : "?") + "language=" + locale;
         await gate.WaitAsync(ct);
         try
         {
             var now = DateTimeOffset.UtcNow;
-            if (cache.TryGetValue(relative, out var stored) && stored.Expires > now) return stored.Value;
+            if (!force && cache.TryGetValue(relative, out var stored) && stored.Expires > now) return stored.Value;
             var credential = token();
             if (string.IsNullOrWhiteSpace(credential)) throw new IOException("请先在设置中保存 TMDB Read Access Token。");
             if (nextRequest > now) await Task.Delay(nextRequest - now, ct);

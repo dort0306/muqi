@@ -115,7 +115,7 @@ internal sealed class SourceDialog : Window
     {
         form.IsEnabled = false;
         InvalidateTest();
-        status.Text = "正在测试目录列表与读取权限…";
+        status.Text = "正在启动媒体源宿主…";
         var token = lifetime.Token;
         try
         {
@@ -163,9 +163,10 @@ internal sealed class SourceDialog : Window
                 probe = new Asset("", source.Id, relative, fileName, "", -1, 0, null, false, Names.Parse(fileName, source.Library));
             }
 
+            await using var host = await ChildHost.StartAsync("SourceHost", token);
+            status.Text = "正在测试目录列表与读取权限…";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(35));
-            await using var host = await ChildHost.StartAsync("SourceHost", timeout.Token);
             await host.Channel.SendAsync("source", new SourceRequest(source, "probe", probe), timeout.Token);
             var response = await host.Channel.ReadAsync(timeout.Token);
             if (response.Type == "error") throw new IOException(HostChannel.Payload<string>(response));
@@ -180,7 +181,8 @@ internal sealed class SourceDialog : Window
             };
             save.IsEnabled = true;
         }
-        catch (OperationCanceledException) { status.Text = "连接测试超时。"; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) { status.Text = "媒体源目录或样例文件读取超时。"; }
         catch (Exception error) when (error is ArgumentException or IOException or System.ComponentModel.Win32Exception)
         {
             status.Text = error is EndOfStreamException ? "媒体源宿主提前退出。" : error.Message;

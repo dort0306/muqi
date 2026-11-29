@@ -21,13 +21,14 @@ public sealed record MediaName(string Title, int? Year, LibraryKind Kind, int? S
 public sealed record Asset(string Id, string SourceId, string Path, string Name, string Version,
     long Size, long Modified, string? ETag, bool Placeholder, MediaName Parsed,
     string? TitleOverride = null, string? Overview = null, int? ProviderId = null, bool Matched = false, bool Missing = false,
-    MediaDetails? Details = null, double? WatchPercent = null, bool ResumeSuggested = false)
+    MediaDetails? Details = null, double? WatchPercent = null, bool ResumeSuggested = false, bool HasLocalOverview = false)
 {
     public string Title => TitleOverride ?? Parsed.Title;
 }
 public sealed record MediaDetails(string OriginalTitle, int? Year, string? ReleaseDate, int? RuntimeMinutes,
     double? Rating, int? Votes, string[] Genres, string[] Cast, string? Director, string? EpisodeTitle,
     string? PosterPath, string? BackdropPath, string? PosterKey = null, string? BackdropKey = null);
+public sealed record SeasonDetails(string? Overview, string? PosterPath, string? PosterKey = null);
 public sealed record Progress(long Position, long Duration, bool Watched, long Updated, long Revision = 0)
 {
     public long Resume => !Watched && Position >= 30_000 && Duration - Position > 10_000
