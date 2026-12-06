@@ -1,0 +1,42 @@
+<Window x:Class="Muqi.PlayerHost.DanmuDialog" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="加载弹幕" Width="560" Height="460" MinWidth="360" MinHeight="360"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{DynamicResource Panel}" Foreground="{DynamicResource Ink}"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13">
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="PlayerTheme.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+            <Style TargetType="Label"><Setter Property="Foreground" Value="{DynamicResource Ink}"/></Style>
+            <Style TargetType="TextBox">
+                <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+                <Setter Property="Background" Value="{DynamicResource Surface}"/>
+                <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+                <Setter Property="CaretBrush" Value="{DynamicResource Ink}"/>
+            </Style>
+        </ResourceDictionary>
+    </Window.Resources>
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+            <RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Label Content="片名或剧名" Target="{Binding ElementName=Query}"/>
+        <DockPanel Grid.Row="1" Margin="0,0,0,8">
+            <Button DockPanel.Dock="Right" x:Name="Search" Content="搜索分集" Margin="8,0,0,0" Padding="8,4" Click="SearchClick"/>
+            <TextBox x:Name="Query" MaxLength="200" Padding="5" TextChanged="InvalidateSearch"/>
+        </DockPanel>
+        <ListBox Grid.Row="2" x:Name="Episodes" DisplayMemberPath="Label" AutomationProperties.Name="分集搜索结果"
+                 Foreground="{DynamicResource Ink}" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}"
+                 SelectionChanged="SelectionChanged"/>
+        <TextBlock Grid.Row="3" x:Name="Status" TextWrapping="Wrap" Margin="0,8" AutomationProperties.LiveSetting="Polite"/>
+        <WrapPanel Grid.Row="4" HorizontalAlignment="Right">
+            <Button x:Name="Local" Content="打开本地 XML…" Click="LocalClick" Padding="8,4"/>
+            <Button x:Name="Load" Content="加载所选分集" IsEnabled="False" Click="LoadClick" Margin="8,0" Padding="8,4"/>
+            <Button Content="关闭" IsCancel="True" Padding="8,4"/>
+        </WrapPanel>
+    </Grid>
+</Window>

@@ -13,6 +13,7 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("RES-04/06 AC06/10 watch tracking", () => { Watch(); return Task.CompletedTask; }),
     ("DAT-03 SCN-04 RES-03 SKP-01 AC04/06/07/09 SQLite", () => { Persistence(); return Task.CompletedTask; }),
     ("SCN-02/07 AC01/04 persistent media exclusions", () => { Exclusions(); return Task.CompletedTask; }),
+    ("SCN-02/04/07 AC01/03/04/16 scan rules, coverage and recovery", Version012Checks.ScanRulesAsync),
     ("SRC-07 SEC-05 AC03/13 paths", () => { Paths(); return Task.CompletedTask; }),
     ("SRC-06/08 AC03 WebDAV statuses and probe", DavParsing),
     ("API-05 SEC-01 AC03/13 100 broker byte ranges", Broker),
@@ -20,14 +21,19 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("SRC-02 API-01/02/08 AC01 source host process", SourceProcess),
     ("MET-01/03/05/06 DAT-06 AC11/16 metadata, artwork and migration", MetadataChecks.RunAsync),
     ("MET-01/05/06 AC11 season metadata, artwork and offline cache", MetadataChecks.SeasonsAsync),
+    ("MAT-03/05 MET-06/07 AC05/11 conservative matching, retries and LRU", Version012Checks.TmdbAsync),
     ("MET-01/06 AC11 Rotten Tomatoes matching and cache", RottenRatingsChecks.RunAsync),
     ("SEC-03 AC03/11 system proxy routing", ProxyChecks.RunAsync),
-    ("PLY-05/07 SKP-04/06 AC08/09 subtitle discovery and timed prompt", SubtitleChecks.RunAsync)
+    ("PLY-05/07 SKP-04/06 AC08/09 subtitle discovery and timed prompt", SubtitleChecks.RunAsync),
+    ("PLY-01/05 SEC-04 AC08 danmu service, XML and seek", DanmuChecks.RunAsync)
 };
 string? native = Environment.GetEnvironmentVariable("MUQI_TEST_MPV_DLL");
 string? video = Environment.GetEnvironmentVariable("MUQI_TEST_VIDEO");
 if (native is { Length: > 0 } && video is { Length: > 0 })
+{
     tests.Add(("PLY-01/08 AC01/03/06 actual libmpv local and broker playback", () => NativePlayer(native, video)));
+    tests.Add(("PLY-01/05 AC08 actual libmpv danmu overlay", () => DanmuChecks.NativeAsync(native, video)));
+}
 if (Environment.GetEnvironmentVariable("MUQI_TEST_ROTTEN") == "1")
     tests.Add(("MET-01 AC11 live Rotten Tomatoes public search", RottenRatingsChecks.LiveAsync));
 
@@ -67,6 +73,30 @@ static void Naming()
     Equal("剧集", Names.Parse("剧集/Season 01/S01E01.mkv", LibraryKind.Tv).Title);
     Equal(true, Names.Parse("Show.S01E02-E22.mkv", LibraryKind.Tv).NeedsReview);
     Equal(true, Names.Parse("Anime - 012 [1080p].mkv", LibraryKind.Tv).NeedsReview);
+    var anime = Names.Parse("Anime/Season 02/[Group] Anime [01] [1080p][HEVC].mkv", LibraryKind.Tv);
+    Equal("Anime", anime.Title);
+    Equal(2, anime.Season);
+    Equal(1, anime.Episodes.Single());
+    Equal("1080p", anime.Quality);
+    Equal(false, anime.NeedsReview);
+    var bare = Names.Parse("Storage/[Group] Anime [01] [1080p].mkv", LibraryKind.Tv);
+    Equal(1, bare.Episodes.Single());
+    Equal(null, bare.Season);
+    Equal(true, bare.NeedsReview);
+    var conflicting = Names.Parse("Anime [01] {tmdb-11} {imdb-tt1111}.mkv", LibraryKind.Tv);
+    Equal(true, new EpisodeCoordinates(2, [1]).Apply(conflicting).NeedsReview);
+    Equal(12, Names.Parse("[Group] Anime - 012 [1080p].mkv", LibraryKind.Tv).AbsoluteEpisode);
+    Equal("1917", Names.Parse("1917 (2019) [2160p].mkv", LibraryKind.Movie).Title);
+    Equal("[Anime]", Names.Parse("[Anime] (2019) [2160p].mkv", LibraryKind.Movie).Title);
+    Equal("Anime [The Beginning]", Names.Parse("Season 01/Anime [The Beginning] 第０１话.mkv", LibraryKind.Tv).Title);
+    Equal("动画标题", Names.Parse("第2季/[Group] 动画标题 第01话 [1080p].mkv", LibraryKind.Tv).Title);
+    Equal("动漫", Names.Parse("Season 02/动漫 第01集.mkv", LibraryKind.Tv).Title);
+    Equal("[Anime]", Names.Parse("Season 02/[Anime] [01] [1080p].mkv", LibraryKind.Tv).Title);
+    Equal(true, Names.Parse("Season 02/Anime Part 2 [01].mkv", LibraryKind.Tv).NeedsReview);
+    Equal(true, Names.Parse("Season 02/Anime S01E01.mkv", LibraryKind.Tv).NeedsReview);
+    Equal(true, Names.IsBonusVideo("[Group] NCOP01 [1080p].mkv"));
+    Equal(true, Names.IsBonusVideo("NCED-2.mkv"));
+    Equal(false, Names.IsBonusVideo("The Menu (2022).mkv"));
     Equal(true, Names.Parse("2024-01-03 News.mkv", LibraryKind.Movie).NeedsReview);
     Equal("Film", Names.Parse("Film.Directors.Cut.2020.mkv", LibraryKind.Movie).Title);
     Equal(false, Names.IsVideo("Film.sample.mp4"));
@@ -213,6 +243,7 @@ static void Exclusions()
         }
         using (var sqlite = new Sqlite(path))
         {
+            Version012Checks.RemoveSchemaFive(sqlite);
             sqlite.Execute("DROP TABLE SeasonMetadata");
             sqlite.Execute("DROP TABLE ExcludedPath");
             sqlite.Execute("ALTER TABLE Asset DROP COLUMN path_key");

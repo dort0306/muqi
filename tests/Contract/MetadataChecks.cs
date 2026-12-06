@@ -26,6 +26,7 @@ internal static class MetadataChecks
             }
             using (var sqlite = new Sqlite(path))
             {
+                Version012Checks.RemoveSchemaFive(sqlite);
                 sqlite.Execute("DROP TABLE AssetMetadata");
                 sqlite.Execute("DROP TABLE SeasonMetadata");
                 sqlite.Execute("DROP TABLE ExcludedPath");
@@ -123,6 +124,7 @@ internal static class MetadataChecks
             using (var initial = new LibraryStore(path)) { }
             using (var sqlite = new Sqlite(path))
             {
+                Version012Checks.RemoveSchemaFive(sqlite);
                 sqlite.Execute("DROP TABLE SeasonMetadata");
                 sqlite.Execute("PRAGMA user_version=3");
             }

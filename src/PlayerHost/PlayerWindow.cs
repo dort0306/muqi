@@ -2,7 +2,9 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -13,6 +15,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using System.Xml;
 using Muqi.Application;
 using Muqi.Domain;
 using Muqi.Infrastructure;
@@ -78,6 +81,11 @@ internal sealed class PlayerWindow : Window
     private ContextMenu? currentMenu;
     private Task latestUpdate = Task.CompletedTask;
     private EpisodeDirection? episodeChange;
+    private readonly DispatcherTimer danmuTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+    private DanmuOverlay? danmu;
+    private CancellationTokenSource? danmuLookup;
+    private string lastDanmuFrame = "";
+    private (long Time, int Width) lastDanmuSample = (-1, 0);
 
     public PlayerWindow(HostChannel channel, PlayerRequest request)
     {
@@ -297,6 +305,7 @@ internal sealed class PlayerWindow : Window
         SizeChanged += (_, _) => ApplyCompact();
         timeline.SizeChanged += (_, _) => DrawChapters();
         timer.Tick += (_, _) => Tick();
+        danmuTimer.Tick += (_, _) => DrawDanmu();
         Loaded += (_, _) => { Activate(); Keyboard.Focus(panel); Open(); };
         Closing += CloseGracefully;
         Closed += (_, _) => appearance.Dispose();
@@ -581,6 +590,8 @@ internal sealed class PlayerWindow : Window
             resumePending = true;
             Seek(request.Start, update: false);
         }
+        if (request.Danmu is { Match: { } match, ServerAddress: { } address })
+            _ = LoadAutomaticDanmuAsync(address, match);
     }
 
     private bool SubtitleAllowed(string address)
@@ -793,6 +804,12 @@ internal sealed class PlayerWindow : Window
         Add(menu, "前进 10 秒", () => Seek(position + 10_000)).IsEnabled = seekable;
         Add(menu, "停止播放", Close);
         menu.Items.Add(new Separator());
+        Add(menu, "加载弹幕…", LoadDanmu).IsEnabled = allowPosition && !finished;
+        var showDanmu = Add(menu, "显示弹幕", () => SetDanmuVisible(!danmuTimer.IsEnabled));
+        showDanmu.IsEnabled = danmu != null && !finished;
+        showDanmu.IsCheckable = true;
+        showDanmu.IsChecked = danmuTimer.IsEnabled;
+        menu.Items.Add(new Separator());
         foreach (double speed in new[] { .5, .75, 1, 1.25, 1.5, 1.75, 2 })
             Add(menu, $"{speed:0.##}×", () => { mpv?.Set("speed", Format(speed)); ShowOsd("activity", $"速度 {speed:0.##}×"); });
         menu.Items.Add(new Separator());
@@ -815,6 +832,85 @@ internal sealed class PlayerWindow : Window
                 $"分辨率 {mpv?.Get("width")} × {mpv?.Get("height")} · {decoding}", "播放信息");
         });
         ShowMenu(menu, settingsButton);
+    }
+
+    private void LoadDanmu()
+    {
+        danmuLookup?.Cancel();
+        var dialog = new DanmuDialog(request.Danmu?.Title ?? request.Title, request.Danmu?.ServerAddress) { Owner = this };
+        if (dialog.ShowDialog() != true || dialog.Overlay == null || closing || finished) return;
+        ApplyDanmu(dialog.Overlay);
+    }
+
+    private async Task LoadAutomaticDanmuAsync(string address, DanmuMatch match)
+    {
+        using var lookup = new CancellationTokenSource();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lookup.Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(40));
+        danmuLookup = lookup;
+        try
+        {
+            var service = new DanmuService(address);
+            var comments = await service.MatchAndLoadAsync(match, deadline.Token);
+            deadline.Token.ThrowIfCancellationRequested();
+            if (comments is not { Count: > 0 })
+            {
+                ShowOsd("captions", "未匹配到可显示的弹幕，可在播放设置中手动加载");
+                return;
+            }
+            var overlay = await Task.Run(() => new DanmuOverlay(comments), deadline.Token);
+            deadline.Token.ThrowIfCancellationRequested();
+            ApplyDanmu(overlay);
+        }
+        catch (OperationCanceledException) when (lookup.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or InvalidDataException or HttpRequestException or XmlException or JsonException or
+            ArgumentException or OperationCanceledException)
+        {
+            if (!lookup.IsCancellationRequested) ShowOsd("captions", "自动加载弹幕失败，可在播放设置中手动加载");
+        }
+        finally { danmuLookup = null; }
+    }
+
+    private void ApplyDanmu(DanmuOverlay overlay)
+    {
+        danmu = overlay;
+        SetDanmuVisible(true);
+        if (danmuTimer.IsEnabled) ShowOsd("captions", $"已加载 {overlay.Count} 条弹幕");
+    }
+
+    private void SetDanmuVisible(bool visible)
+    {
+        lastDanmuSample = (-1, 0);
+        if (visible)
+        {
+            danmuTimer.Start();
+            DrawDanmu();
+        }
+        else
+        {
+            danmuTimer.Stop();
+            mpv?.HideDanmu();
+            lastDanmuFrame = "";
+        }
+    }
+
+    private void DrawDanmu()
+    {
+        if (mpv == null || danmu == null || closing || finished || video.ActualHeight <= 0) return;
+        int width = (int)Math.Clamp(Math.Round(720 * video.ActualWidth / video.ActualHeight), 1, 16384);
+        long time = mpv.Milliseconds("time-pos");
+        if (lastDanmuSample == (time, width)) return;
+        bool resized = lastDanmuSample.Width != width;
+        lastDanmuSample = (time, width);
+        string frame = danmu.Frame(time, width);
+        if (frame == lastDanmuFrame && !resized) return;
+        if (!mpv.ShowDanmu(frame, width))
+        {
+            SetDanmuVisible(false);
+            ShowOsd("captions", "播放引擎未能显示弹幕");
+            return;
+        }
+        lastDanmuFrame = frame;
     }
 
     private void AddSegment(SegmentKind kind)
@@ -983,6 +1079,8 @@ internal sealed class PlayerWindow : Window
 
     private void Failed(string message)
     {
+        danmuLookup?.Cancel();
+        if (danmuTimer.IsEnabled) SetDanmuVisible(false);
         finished = true;
         pause.IsEnabled = false;
         preview.Close();
@@ -1015,6 +1113,8 @@ internal sealed class PlayerWindow : Window
         e.Cancel = true;
         if (closing) return;
         closing = true;
+        danmuLookup?.Cancel();
+        danmuTimer.Stop();
         WindowFrame.AllowForeground(request.DesktopProcessId);
         pause.IsEnabled = previousEpisode.IsEnabled = nextEpisode.IsEnabled = false;
         preview.Close();

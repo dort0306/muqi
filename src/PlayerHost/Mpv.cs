@@ -122,6 +122,9 @@ internal sealed class Mpv : IDisposable
     public long Milliseconds(string name) => (long)Math.Clamp(Number(name) * 1000, 0, 1e14);
 
     public bool Command(params string[] values) => Invoke(values, false);
+    public bool ShowDanmu(string frame, int width) =>
+        Command("osd-overlay", "1", "ass-events", frame, width.ToString(CultureInfo.InvariantCulture), "720");
+    public bool HideDanmu() => Command("osd-overlay", "1", "none", "");
     public bool QueueCommand(params string[] values) => Invoke(values, true);
 
     private bool Invoke(string[] values, bool queued)

@@ -510,9 +510,13 @@
                           HorizontalScrollBarVisibility="Disabled">
                 <StackPanel x:Name="Management" MaxWidth="960" Margin="0,0,20,24"/>
             </ScrollViewer>
-            <TextBlock Grid.Row="3" x:Name="Status" Margin="2,10,0,0" TextTrimming="CharacterEllipsis" FontSize="12"
-                ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
-                Foreground="{DynamicResource Faint}" AutomationProperties.LiveSetting="Polite"/>
+            <DockPanel Grid.Row="3" Margin="2,8,0,0">
+                <Button x:Name="TaskDetailsButton" DockPanel.Dock="Right" Content="任务明细" Click="OpenLatestTask"
+                        Visibility="Collapsed" Margin="8,0,0,0"/>
+                <TextBlock x:Name="Status" TextTrimming="CharacterEllipsis" FontSize="12" VerticalAlignment="Center"
+                    ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                    Foreground="{DynamicResource Faint}" AutomationProperties.LiveSetting="Polite"/>
+            </DockPanel>
         </Grid>
     </Grid>
 </Window>

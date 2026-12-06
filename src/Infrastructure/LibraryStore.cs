@@ -26,12 +26,13 @@ public sealed class LibraryStore : IDisposable
         {
             db.Execute("PRAGMA busy_timeout=5000");
             var schema = db.Query("PRAGMA user_version", r => r.Number(0)).Single();
-            if (schema > 4) throw new IOException("数据库由更高版本创建。");
+            if (schema > 5) throw new IOException("数据库由更高版本创建。");
             db.Execute("PRAGMA foreign_keys=ON");
             db.Execute("PRAGMA journal_mode=WAL");
             db.Execute("PRAGMA synchronous=FULL");
-            if (schema == 0) db.Transaction(() => { CreateSchema(); CreateMetadataSchema(); CreateExclusionSchema(); CreateSeasonSchema(); });
-            else if (schema < 4)
+            if (schema == 0)
+                db.Transaction(() => { CreateSchema(); CreateMetadataSchema(); CreateExclusionSchema(); CreateSeasonSchema(); CreateRefreshSchema(); });
+            else if (schema < 5)
             {
                 string backup = path + $".schema{schema}-" + Guid.NewGuid().ToString("N") + ".bak";
                 db.BackupTo(backup);
@@ -39,13 +40,62 @@ public sealed class LibraryStore : IDisposable
                 {
                     if (schema == 1) CreateMetadataSchema();
                     if (schema < 3) CreateExclusionSchema();
-                    CreateSeasonSchema();
+                    if (schema < 4) CreateSeasonSchema();
+                    CreateRefreshSchema();
                 });
             }
             db.Execute("UPDATE ScanRun SET state='Interrupted',finished=? WHERE state='Enumerating'", Now());
         }
         catch { db.Dispose(); throw; }
     }
+
+    private void CreateRefreshSchema()
+    {
+        db.Execute("ALTER TABLE Source ADD COLUMN scan_include INTEGER NOT NULL DEFAULT 0");
+        db.Execute("""
+            CREATE TABLE ScanExclusion(source TEXT NOT NULL REFERENCES Source(id), path_key TEXT NOT NULL,
+                path TEXT NOT NULL, directory INTEGER NOT NULL, reason TEXT NOT NULL, parent_key TEXT NOT NULL,
+                PRIMARY KEY(source,directory,path_key)) WITHOUT ROWID
+            """);
+        db.Execute("CREATE INDEX ScanExclusion_parent ON ScanExclusion(source,parent_key)");
+        db.Execute("""
+            CREATE TABLE IncludedDirectory(source TEXT NOT NULL REFERENCES Source(id), path_key TEXT NOT NULL,
+                path TEXT NOT NULL, PRIMARY KEY(source,path_key)) WITHOUT ROWID
+            """);
+        db.Execute("CREATE TABLE MetadataThrottle(provider TEXT PRIMARY KEY, until_ms INTEGER NOT NULL) WITHOUT ROWID");
+        db.Execute("""
+            CREATE TABLE MetadataRetry(asset TEXT PRIMARY KEY REFERENCES Asset(id), version TEXT NOT NULL,
+                reason TEXT NOT NULL, until_ms INTEGER NOT NULL, artwork_only INTEGER NOT NULL) WITHOUT ROWID
+            """);
+        db.Execute("PRAGMA user_version=5");
+    }
+
+    public DateTimeOffset TmdbRetryAfter() => DateTimeOffset.FromUnixTimeMilliseconds(db.Query("""
+        SELECT until_ms FROM MetadataThrottle WHERE provider='tmdb'
+        """, r => r.Number(0)).SingleOrDefault());
+
+    public void DeferTmdb(DateTimeOffset until) => db.Execute("""
+        INSERT INTO MetadataThrottle(provider,until_ms) VALUES('tmdb',?)
+        ON CONFLICT(provider) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)
+        """, until.ToUnixTimeMilliseconds());
+
+    public sealed record PendingMetadata(string AssetId, string Path, string Reason, DateTimeOffset Until, bool ArtworkOnly);
+
+    public List<PendingMetadata> PendingMetadataFor(string source) => db.Query("""
+        SELECT r.asset,a.path,r.reason,r.until_ms,r.artwork_only FROM MetadataRetry r JOIN Asset a ON a.id=r.asset
+        WHERE a.source=? AND a.version=r.version AND a.missing=0 AND (a.locked=0 OR a.provider_id IS NOT NULL) AND
+        """ + " " + VisibleAsset, r => new PendingMetadata(r.Text(0)!, r.Text(1)!, r.Text(2)!,
+        DateTimeOffset.FromUnixTimeMilliseconds(r.Number(3)), r.Number(4) != 0), source);
+
+    public void DeferMetadata(Asset asset, string reason, DateTimeOffset until, bool artworkOnly) => db.Execute("""
+        INSERT INTO MetadataRetry(asset,version,reason,until_ms,artwork_only)
+        SELECT id,version,?,?,? FROM Asset WHERE id=? AND version=?
+        ON CONFLICT(asset) DO UPDATE SET version=excluded.version,reason=excluded.reason,
+            until_ms=excluded.until_ms,artwork_only=excluded.artwork_only
+        """, reason, until.ToUnixTimeMilliseconds(), artworkOnly, asset.Id, asset.Version);
+
+    public void ClearMetadataRetry(Asset asset) =>
+        db.Execute("DELETE FROM MetadataRetry WHERE asset=? AND version=?", asset.Id, asset.Version);
 
     private void CreateSeasonSchema()
     {
@@ -91,6 +141,27 @@ public sealed class LibraryStore : IDisposable
         ? Uri.UnescapeDataString(path) : path.Replace('\\', '/').ToUpperInvariant();
 
     public sealed record ExcludedFile(string SourceId, string SourceName, SourceKind Kind, string Path);
+    public sealed record RuleExclusion(string SourceId, string SourceName, SourceKind Kind, string Path, bool Directory, string Reason);
+
+    public List<RuleExclusion> ScanExclusions() => db.Query("""
+        SELECT x.source,s.name,s.kind,x.path,x.directory,x.reason FROM ScanExclusion x
+        JOIN Source s ON s.id=x.source WHERE s.disabled=0 ORDER BY s.name,x.path
+        """, r => new RuleExclusion(r.Text(0)!, r.Text(1)!, (SourceKind)r.Number(2),
+        r.Text(3)!, r.Number(4) != 0, r.Text(5)!));
+
+    public string[] IncludedDirectories(string source) => db.Query("""
+        SELECT path FROM IncludedDirectory WHERE source=? ORDER BY path LIMIT 1000
+        """, r => r.Text(0)!, source).ToArray();
+
+    public bool IncludeDirectory(MediaSource source, string path) => db.Query("""
+        INSERT OR IGNORE INTO IncludedDirectory(source,path_key,path)
+        SELECT ?,?,? WHERE (SELECT count(*) FROM IncludedDirectory WHERE source=?)<1000
+            AND (SELECT coalesce(sum(length(path)+2),0) FROM IncludedDirectory WHERE source=?) + length(?)+2 <= 75_000
+        RETURNING 1
+        """, r => r.Number(0), source.Id, PathKey(source.Kind, path), path, source.Id, source.Id, path).Count != 0;
+
+    public void ResetIncludedDirectories(MediaSource source) =>
+        db.Execute("DELETE FROM IncludedDirectory WHERE source=?", source.Id);
 
     public List<ExcludedFile> ExcludedFiles() => db.Query("""
         SELECT x.source,s.name,s.kind,x.path FROM ExcludedPath x JOIN Source s ON s.id=x.source ORDER BY s.name,x.path
@@ -106,7 +177,13 @@ public sealed class LibraryStore : IDisposable
     public void RestoreFile(ExcludedFile file) => db.Execute("DELETE FROM ExcludedPath WHERE source=? AND path_key=?",
         file.SourceId, PathKey(file.Kind, file.Path));
 
-    public bool IsExcluded(MediaSource source, string path) => HasExclusion(source.Id, PathKey(source.Kind, path));
+    public bool IsExcluded(MediaSource source, string path)
+    {
+        string key = PathKey(source.Kind, path);
+        return HasExclusion(source.Id, key) || db.Query(
+            "WITH a(source,path_key) AS (VALUES(?,?)) SELECT 1 FROM a WHERE " + RuleExclusionSql,
+            r => r.Number(0), source.Id, key).Count > 0;
+    }
 
     private bool HasExclusion(string source, string pathKey) => db.Query("""
         SELECT 1 FROM ExcludedPath WHERE source=? AND path_key=?
@@ -160,9 +237,9 @@ public sealed class LibraryStore : IDisposable
     }
 
     public List<MediaSource> Sources() => db.Query("""
-        SELECT id,kind,library,name,root,credential,health,metadata FROM Source WHERE disabled=0 ORDER BY name
+        SELECT id,kind,library,name,root,credential,health,metadata,scan_include FROM Source WHERE disabled=0 ORDER BY name
         """, r => new MediaSource(r.Text(0)!, (SourceKind)r.Number(1), (LibraryKind)r.Number(2),
-            r.Text(3)!, r.Text(4)!, r.Text(5)!, r.Text(6)!, r.Number(7) != 0));
+            r.Text(3)!, r.Text(4)!, r.Text(5)!, r.Text(6)!, r.Number(7) != 0, (ScanIncludes)r.Number(8)));
 
     public MediaSource? FindSource(SourceKind kind, LibraryKind library, string root) =>
         Sources().FirstOrDefault(x => x.Kind == kind && x.Library == library &&
@@ -173,16 +250,16 @@ public sealed class LibraryStore : IDisposable
         if (db.Query("SELECT id FROM Source WHERE id=?", r => r.Text(0), source.Id).Count > 0)
         {
             db.Execute("""
-                UPDATE Source SET library=?,name=?,credential=?,health=?,metadata=?,disabled=0 WHERE id=?
-                """, (int)source.Library, source.Name, source.CredentialRef, source.Health, source.MetadataEnabled, source.Id);
+                UPDATE Source SET library=?,name=?,credential=?,health=?,metadata=?,scan_include=?,disabled=0 WHERE id=?
+                """, (int)source.Library, source.Name, source.CredentialRef, source.Health, source.MetadataEnabled, (int)source.Include, source.Id);
             return;
         }
         db.Execute("""
-            INSERT INTO Source(id,kind,library,name,root,credential,health,metadata) VALUES(?,?,?,?,?,?,?,?)
+            INSERT INTO Source(id,kind,library,name,root,credential,health,metadata,scan_include) VALUES(?,?,?,?,?,?,?,?,?)
             ON CONFLICT(kind,root,library) DO UPDATE SET name=excluded.name,credential=excluded.credential,
-                health=excluded.health,metadata=excluded.metadata,disabled=0
+                health=excluded.health,metadata=excluded.metadata,scan_include=excluded.scan_include,disabled=0
             """, source.Id, (int)source.Kind, (int)source.Library, source.Name, source.Root,
-            source.CredentialRef, source.Health, source.MetadataEnabled);
+            source.CredentialRef, source.Health, source.MetadataEnabled, (int)source.Include);
     }
 
     public void Disable(MediaSource source) => db.Execute("UPDATE Source SET disabled=1,credential='' WHERE id=?", source.Id);
@@ -200,7 +277,7 @@ public sealed class LibraryStore : IDisposable
             bool hasRules = db.Query("SELECT 1 FROM ExcludedPath WHERE source=? LIMIT 1", r => r.Number(0), source.Id).Count > 0;
             foreach (var entry in batch.Entries)
             {
-                if (entry.Directory || !Names.IsVideo(entry.Name)) continue;
+                if (entry.Directory || entry.IgnoreReason != null || !Names.IsVideo(entry.Name)) continue;
                 string pathKey = PathKey(source.Kind, entry.Path);
                 // Keep the exclusion independent of scan coverage and preserve the underlying asset for restoration.
                 if (!hasRules || !HasExclusion(source.Id, pathKey)) visible++;
@@ -216,7 +293,10 @@ public sealed class LibraryStore : IDisposable
                     path_key=excluded.path_key,name=excluded.name,size=excluded.size,modified=excluded.modified,
                     version=CASE WHEN Asset.scan_version=excluded.scan_version THEN Asset.version ELSE excluded.version END,
                     scan_version=excluded.scan_version,
-                    etag=excluded.etag,placeholder=excluded.placeholder,parsed=excluded.parsed,
+                    etag=excluded.etag,placeholder=excluded.placeholder,
+                    parsed=CASE WHEN json_extract(Asset.parsed,'$.CoordinatesConfirmed')=1 OR
+                        (Asset.provider_id IS NOT NULL AND json_extract(Asset.parsed,'$.Kind')<>json_extract(excluded.parsed,'$.Kind'))
+                        THEN Asset.parsed ELSE excluded.parsed END,
                     missing=0,first_absent=NULL,generation=excluded.generation
                     """, Guid.NewGuid().ToString(), source.Id, key, entry.Path, pathKey, batch.Directory, entry.Name, entry.Size,
                     entry.Modified, entry.Version, entry.Version, entry.ETag, entry.Placeholder,
@@ -227,28 +307,48 @@ public sealed class LibraryStore : IDisposable
         return visible;
     }
 
-    public void EndScan(string source, string generation, string state, IEnumerable<string> covered)
+    public void EndScan(string source, string generation, string state, IEnumerable<string> covered,
+        IEnumerable<ScanExclusion>? excluded = null)
     {
         db.Transaction(() =>
         {
             db.Execute("UPDATE ScanRun SET state=?,finished=? WHERE id=?", state, Now(), generation);
             if (state is not ("Completed" or "PartialFailed")) return;
             long now = Now();
+            var kind = (SourceKind)db.Query("SELECT kind FROM Source WHERE id=?", r => r.Number(0), source).Single();
+            var directories = covered.ToArray();
+            if (state == "Completed")
+                db.Execute("DELETE FROM ScanExclusion WHERE source=?", source);
+            else
+                foreach (string directory in directories)
+                {
+                    string key = PathKey(kind, directory);
+                    db.Execute("""
+                        DELETE FROM ScanExclusion WHERE source=? AND
+                            ((directory=0 AND parent_key=?) OR (directory=1 AND path_key=?))
+                        """, source, key, key);
+                }
+            foreach (var rule in excluded ?? [])
+                db.Execute("""
+                    INSERT OR REPLACE INTO ScanExclusion(source,path_key,path,directory,reason,parent_key)
+                    VALUES(?,?,?,?,?,?)
+                    """, source, PathKey(kind, rule.Path), rule.Path, rule.Directory, rule.Reason, PathKey(kind, rule.Parent));
+            if (excluded != null)
+                db.Execute("UPDATE Asset AS a SET first_absent=NULL WHERE a.source=? AND first_absent IS NOT NULL AND " +
+                    RuleExclusionSql, source);
+
+            const string absent = """
+                UPDATE Asset AS a SET missing=CASE WHEN first_absent<=? THEN 1 ELSE missing END,
+                    first_absent=COALESCE(first_absent,?)
+                WHERE source=? AND generation<>? AND generation<>'direct' AND NOT
+                """;
             if (state == "Completed")
             {
-                db.Execute("""
-                    UPDATE Asset SET missing=CASE WHEN first_absent<=? THEN 1 ELSE missing END,
-                        first_absent=COALESCE(first_absent,?)
-                    WHERE source=? AND generation<>? AND generation<>'direct'
-                    """, now - 86_400_000, now, source, generation);
+                db.Execute(absent + " " + RuleExclusionSql, now - 86_400_000, now, source, generation);
                 return;
             }
-            foreach (var directory in covered)
-                db.Execute("""
-                    UPDATE Asset SET missing=CASE WHEN first_absent<=? THEN 1 ELSE missing END,
-                    first_absent=COALESCE(first_absent,?)
-                    WHERE source=? AND directory=? AND generation<>?
-                    """, now - 86_400_000, now, source, directory, generation);
+            foreach (var directory in directories)
+                db.Execute(absent + " " + RuleExclusionSql + " AND directory=?", now - 86_400_000, now, source, generation, directory);
         });
     }
 
@@ -270,7 +370,12 @@ public sealed class LibraryStore : IDisposable
         LEFT JOIN Progress p ON p.asset=a.id AND p.version=a.version AND p.profile='default'
         """;
 
-    private const string VisibleAsset = "NOT EXISTS (SELECT 1 FROM ExcludedPath x WHERE x.source=a.source AND x.path_key=a.path_key)";
+    private const string RuleExclusionSql = """
+        (EXISTS (SELECT 1 FROM ScanExclusion x WHERE x.source=a.source AND x.directory=0 AND x.path_key=a.path_key)
+        OR EXISTS (SELECT 1 FROM ScanExclusion x WHERE x.source=a.source AND x.directory=1 AND
+            (x.path_key='' OR substr(a.path_key,1,length(x.path_key)+1)=x.path_key||'/')))
+        """;
+    private const string VisibleAsset = "NOT EXISTS (SELECT 1 FROM ExcludedPath x WHERE x.source=a.source AND x.path_key=a.path_key) AND NOT " + RuleExclusionSql;
 
     private const string AssetFilter = AssetJoin + " WHERE s.disabled=0 AND " + VisibleAsset + " " + """
             AND (? IS NULL OR s.id=?)
@@ -392,6 +497,31 @@ public sealed class LibraryStore : IDisposable
     public List<Asset> Assets(string search = "", string filter = "", string? source = null, bool forceMetadata = false) =>
         QueryAssets(AssetArguments(search, filter, source, forceMetadata), filter, search.Length > 0 ? 500 : 50_000, 0);
 
+    public Asset? VisibleFile(string source, string id) => db.Query(AssetColumns + " " + AssetJoin +
+        " WHERE a.source=? AND a.id=? AND s.disabled=0 AND " + VisibleAsset, ReadAsset, source, id).SingleOrDefault();
+
+    public List<(string Id, string Path)> MetadataQueue(string source, bool force) => db.Query(
+        "SELECT a.id,a.path " + AssetFilter + " ORDER BY a.name,a.id",
+        r => (Id: r.Text(0)!, Path: r.Text(1)!), AssetArguments("", "联网资料", source, force));
+
+    public void RefreshParsedNames(MediaSource source)
+    {
+        var rows = db.Query("""
+            SELECT id,path FROM Asset WHERE source=? AND provider_id IS NULL AND locked=0
+                AND coalesce(json_extract(parsed,'$.CoordinatesConfirmed'),0)=0
+                AND coalesce(json_extract(parsed,'$.ParserVersion'),0)<?
+            """, r => (Id: r.Text(0)!, Path: r.Text(1)!), source.Id, Names.ParserVersion);
+        if (rows.Count == 0) return;
+        db.Transaction(() =>
+        {
+            foreach (var row in rows)
+            {
+                var parsed = Names.Parse(source.Kind == SourceKind.WebDav ? Uri.UnescapeDataString(row.Path) : row.Path, source.Library);
+                db.Execute("UPDATE Asset SET parsed=? WHERE id=?", JsonSerializer.Serialize(parsed, StoredJson), row.Id);
+            }
+        });
+    }
+
     public (List<Asset> Assets, int Count, int Page) Browse(string search, string filter, int page, int pageSize)
     {
         var args = AssetArguments(search, filter, null, false);
@@ -482,14 +612,40 @@ public sealed class LibraryStore : IDisposable
         WHERE Segment.asset=excluded.asset AND Segment.version=excluded.version
         """, segment.Id, asset.Id, asset.Version, (int)segment.Kind, segment.Start, segment.End, segment.Confirmed, segment.Origin);
 
-    public void Correct(Asset asset, string title, string? overview, int? provider, MediaDetails? details = null)
+    public void ConfirmCoordinates(Asset asset, EpisodeCoordinates coordinates) => db.Transaction(() =>
+    {
+        SaveCoordinates(asset, coordinates);
+        ClearMetadataRetry(asset);
+    });
+
+    private void SaveCoordinates(Asset asset, EpisodeCoordinates coordinates)
+    {
+        var parsed = asset.Parsed;
+        if (parsed.ParserVersion < Names.ParserVersion)
+        {
+            var kind = (SourceKind)db.Query("SELECT kind FROM Source WHERE id=?", r => r.Number(0), asset.SourceId).Single();
+            var path = kind == SourceKind.WebDav ? Uri.UnescapeDataString(asset.Path) : asset.Path;
+            parsed = Names.Parse(path, parsed.Kind);
+        }
+        string name = JsonSerializer.Serialize(coordinates.Apply(parsed), StoredJson);
+        if (db.Query("""
+            UPDATE Asset SET parsed=? WHERE id=? AND version=? AND provider_id IS ?
+            RETURNING 1
+            """, r => r.Number(0), name, asset.Id, asset.Version, asset.ProviderId).Count != 1)
+            throw new IOException("文件或资料绑定已变化，请重新选择。");
+    }
+
+    public void Correct(Asset asset, string title, string? overview, int? provider, MediaDetails? details = null,
+        EpisodeCoordinates? coordinates = null)
     {
         db.Transaction(() =>
         {
+            if (coordinates != null) SaveCoordinates(asset, coordinates);
             db.Execute("DELETE FROM AssetMetadata WHERE asset=? AND provider IS NOT ?", asset.Id, provider);
             db.Execute("UPDATE Asset SET title_override=?,overview=?,provider_id=?,locked=1 WHERE id=?",
                 title, overview, provider, asset.Id);
             if (provider is int id && details != null) PutMetadata(asset, id, details);
+            if (coordinates != null || provider != asset.ProviderId) ClearMetadataRetry(asset);
         });
     }
 
@@ -500,9 +656,11 @@ public sealed class LibraryStore : IDisposable
         db.Transaction(() =>
         {
             var matches = db.Query("""
-                SELECT 1 FROM Asset a JOIN Source s ON s.id=a.source WHERE a.id=? AND a.version=?
+                SELECT 1 FROM Asset a JOIN Source s ON s.id=a.source WHERE a.id=? AND a.version=? AND a.missing=0
                     AND a.provider_id IS ? AND (a.locked=0 OR a.provider_id IS NOT NULL) AND s.disabled=0 AND s.metadata=1
-                """ + " AND " + VisibleAsset, r => r.Number(0), asset.Id, asset.Version, asset.ProviderId);
+                    AND json_extract(a.parsed,'$.Season') IS ? AND coalesce(json_extract(a.parsed,'$.Episodes'),'[]')=?
+                """ + " AND " + VisibleAsset, r => r.Number(0), asset.Id, asset.Version, asset.ProviderId,
+                asset.Parsed.Season, JsonSerializer.Serialize(asset.Parsed.Episodes));
             if (matches.Count != 1) return;
             db.Execute("""
                 UPDATE Asset SET title_override=CASE WHEN locked=0 THEN ? ELSE title_override END,
@@ -536,8 +694,11 @@ public sealed class LibraryStore : IDisposable
                 '$.BackdropKey',coalesce(?,json_extract(details,'$.BackdropKey'))), artwork_checked=?
             WHERE asset=? AND provider=? AND kind=?
                 AND json_extract(details,'$.PosterPath') IS ? AND json_extract(details,'$.BackdropPath') IS ?
-            """, details.PosterKey, details.BackdropKey, Now(), asset.Id, provider,
-            (int)asset.Parsed.Kind, details.PosterPath, details.BackdropPath);
+                AND EXISTS (SELECT 1 FROM Asset a JOIN Source s ON s.id=a.source WHERE a.id=AssetMetadata.asset
+                    AND a.version=? AND s.disabled=0 AND s.metadata=1 AND
+            """ + " " + VisibleAsset + ")",
+            details.PosterKey, details.BackdropKey, Now(), asset.Id, provider,
+            (int)asset.Parsed.Kind, details.PosterPath, details.BackdropPath, asset.Version);
     }
 
     public bool SidecarChecked(Asset asset) => db.Query("""

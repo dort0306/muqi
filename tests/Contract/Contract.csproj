@@ -2,7 +2,7 @@
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/SourceHost/SourceHost.csproj" />
-    <ProjectReference Include="../../src/PlayerHost/PlayerHost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../../src/PlayerHost/PlayerHost.csproj" />
   </ItemGroup>
   <Target Name="CopyTestPlayer" AfterTargets="Build">
     <ItemGroup><TestPlayer Include="../../src/PlayerHost/bin/$(Configuration)/$(TargetFramework)/Muqi.PlayerHost.*" /></ItemGroup>

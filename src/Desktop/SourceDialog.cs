@@ -20,6 +20,12 @@ internal sealed class SourceDialog : Window
     private readonly PasswordBox password = new() { MaxLength = 1200 };
     private readonly TextBox sample = new() { MaxLength = 32_000 };
     private readonly CheckBox metadata = new() { Content = "允许向 TMDB 发送清理后的片名、年份和外部 ID" };
+    private readonly (ScanIncludes Flag, CheckBox Control)[] scanOptions =
+    [
+        (ScanIncludes.Extras, new() { Content = "扫描 Extras 目录" }),
+        (ScanIncludes.Specials, new() { Content = "扫描 Specials 目录" }),
+        (ScanIncludes.BonusFiles, new() { Content = "扫描 NCOP、NCED 和 Menu 等附加视频" })
+    ];
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 8) };
     private readonly StackPanel form = new() { Margin = new Thickness(22) };
     private readonly Button pick;
@@ -62,6 +68,13 @@ internal sealed class SourceDialog : Window
         Field(form, "库类型", library);
         library.SelectionChanged += (_, _) => InvalidateTest();
         form.Children.Add(metadata);
+        foreach (var (flag, control) in scanOptions)
+        {
+            control.IsChecked = existing?.Include.HasFlag(flag) == true;
+            control.Checked += (_, _) => InvalidateTest();
+            control.Unchecked += (_, _) => InvalidateTest();
+            form.Children.Add(control);
+        }
         form.Children.Add(status);
         var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         form.Children.Add(actions);
@@ -148,7 +161,9 @@ internal sealed class SourceDialog : Window
             string relative = sample.Text.Trim();
             Asset? probe = null;
             source = source with { Id = previous?.Id ?? source.Id, Root = previous?.Root ?? root, CredentialRef = reference,
-                Health = "Online", MetadataEnabled = metadata.IsChecked == true };
+                Health = "Online", MetadataEnabled = metadata.IsChecked == true,
+                Include = scanOptions.Where(x => x.Control.IsChecked == true)
+                    .Aggregate(ScanIncludes.None, (current, option) => current | option.Flag) };
             if (relative.Length > 0)
             {
                 string fileName;

@@ -52,7 +52,9 @@ internal static class Program
         FileSource? files = dav is null ? new(source, secret) : null;
         if (request.Operation == "scan")
         {
-            await ScanAsync(channel, dav, files, ct);
+            await foreach (var batch in ScanDirectoriesAsync(dav, files, source.Include, request.IncludedDirectories ?? [], ct))
+                await channel.SendAsync("batch", batch, ct);
+            await channel.SendAsync("done", true, ct);
             return;
         }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -183,39 +185,85 @@ internal static class Program
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    private static async Task ScanAsync(HostChannel channel, DavSource? dav, FileSource? files, CancellationToken ct)
+    internal static async IAsyncEnumerable<DirectoryBatch> ScanDirectoriesAsync(DavSource? dav, FileSource? files,
+        ScanIncludes includes, string[] overrides, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        Queue<string> pending = new();
-        HashSet<string> queued = new(dav is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) { "" };
-        pending.Enqueue("");
-        while (pending.TryDequeue(out string? path))
+        var comparer = dav is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var included = overrides.ToHashSet(comparer);
+        HashSet<string> queued = new(comparer) { "" };
+        Queue<(string Path, string? Ignore)> pending = new();
+        pending.Enqueue(("", null));
+        while (pending.TryDequeue(out var directory))
         {
-            List<MediaEntry> batch = [];
+            ct.ThrowIfCancellationRequested();
+            var (path, ignore) = directory;
+            if (ignore != null)
+            {
+                yield return new(path, [], false, IgnoreReason: ignore);
+                continue;
+            }
+            List<MediaEntry> entries = [];
+            long listingBytes = 0;
             string? error = null;
             try
             {
+                // Check the entire listing before publishing entries. A hidden marker can be its last item.
                 await foreach (var entry in ListAsync(dav, files, path, ct))
                 {
-                    if (entry.Directory)
+                    if (!entry.Directory && entry.Name.Equals(".nomedia", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (!entry.Name.Equals("sample", StringComparison.OrdinalIgnoreCase) && queued.Add(entry.Path))
-                            pending.Enqueue(entry.Path);
-                        continue;
+                        ignore = ".nomedia";
+                        break;
                     }
-                    if (!Names.IsVideo(entry.Name)) continue;
-                    batch.Add(entry);
-                    if (batch.Count < 16) continue;
-                    await channel.SendAsync("batch", new DirectoryBatch(path, batch.ToArray(), false), ct);
-                    batch.Clear();
+                    if (!entry.Directory && !Names.IsVideo(entry.Name)) continue;
+                    listingBytes += 128L + 2L * (entry.Path.Length + entry.Name.Length + (entry.ETag?.Length ?? 0));
+                    if (entries.Count == 50_000 || listingBytes > 64 * 1024 * 1024)
+                        throw new IOException("目录中的候选文件及子目录过多。");
+                    entries.Add(entry);
                 }
             }
             catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or UnauthorizedAccessException or HttpRequestException or XmlException or OperationCanceledException)
             {
                 error = Message(e);
             }
-            await channel.SendAsync("batch", new DirectoryBatch(path, batch.ToArray(), error is null, error), ct);
+            if (error != null || ignore != null)
+            {
+                yield return new(path, [], false, error, ignore);
+                continue;
+            }
+
+            List<MediaEntry> batch = [];
+            int chars = 0;
+            foreach (var entry in entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (entry.Directory)
+                {
+                    if (entry.Name.Equals("sample", StringComparison.OrdinalIgnoreCase) || !queued.Add(entry.Path)) continue;
+                    string? reason = null;
+                    if (!included.Contains(entry.Path))
+                    {
+                        if (!includes.HasFlag(ScanIncludes.Extras) && entry.Name.Equals("Extras", StringComparison.OrdinalIgnoreCase))
+                            reason = "Extras";
+                        if (!includes.HasFlag(ScanIncludes.Specials) && entry.Name.Equals("Specials", StringComparison.OrdinalIgnoreCase))
+                            reason = "Specials";
+                    }
+                    pending.Enqueue((entry.Path, reason));
+                    continue;
+                }
+                int entryChars = entry.Path.Length + entry.Name.Length + (entry.ETag?.Length ?? 0);
+                if (batch.Count == 16 || (batch.Count > 0 && chars + entryChars > 100_000))
+                {
+                    yield return new(path, batch.ToArray(), false);
+                    batch.Clear();
+                    chars = 0;
+                }
+                batch.Add(!includes.HasFlag(ScanIncludes.BonusFiles) && Names.IsBonusVideo(entry.Name)
+                    ? entry with { IgnoreReason = "原盘附加视频" } : entry);
+                chars += entryChars;
+            }
+            yield return new(path, batch.ToArray(), true);
         }
-        await channel.SendAsync("done", true, ct);
     }
 
     private static async IAsyncEnumerable<MediaEntry> ListAsync(DavSource? dav, FileSource? files, string path,

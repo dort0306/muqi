@@ -7,7 +7,7 @@ namespace Muqi.Desktop;
 
 internal sealed record UserSettings(string? NativeLibrary = null, bool AutoIntro = false, bool AutoCredits = false,
     bool AutoNext = true, bool AutoScan = true, int SchemaVersion = 1, bool ShowSkipButton = true, int Volume = 75,
-    ThemePreference Theme = ThemePreference.Dark, bool ShowRottenRatings = false)
+    ThemePreference Theme = ThemePreference.Dark, bool ShowRottenRatings = false, bool AutoDanmu = false)
 {
     private static string Location => Path.Combine(LibraryStore.DataDirectory, "settings.json");
 

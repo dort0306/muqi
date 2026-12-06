@@ -19,7 +19,7 @@ public partial class MainWindow : Window
 {
     private const int PageSize = 48;
     private readonly LibraryStore store;
-    private readonly TmdbClient tmdb = new();
+    private readonly TmdbClient tmdb;
     private readonly ArtworkCache artwork = new();
     private readonly RottenRatingsClient rottenRatings;
     private readonly CancellationTokenSource lifetime = new();
@@ -53,6 +53,9 @@ public partial class MainWindow : Window
     public MainWindow(LibraryStore store)
     {
         this.store = store;
+        tmdb = new TmdbClient(
+            () => Dispatcher.Invoke(store.TmdbRetryAfter),
+            until => Dispatcher.Invoke(() => store.DeferTmdb(until)));
         rottenRatings = new RottenRatingsClient(store.DatabaseDirectory);
         episodePreviews = new EpisodePreviews(store.DatabaseDirectory, lifetime.Token);
         settings = UserSettings.Read(out bool recovered);
@@ -513,14 +516,27 @@ public partial class MainWindow : Window
         if (page == "设置") { ShowSettings(); return; }
         if (page == "已排除")
         {
-            Caption.Text = "右键点击文件或单集可将视频从媒体库排除。在此恢复已排除的文件。";
+            Caption.Text = "查看手动排除和扫描规则，以及对应的恢复方法。";
             var files = store.ExcludedFiles();
-            if (files.Count == 0) Management.Children.Add(Note("还没有排除的视频。"));
+            var rules = store.ScanExclusions();
+            if (files.Count == 0 && rules.Count == 0) Management.Children.Add(Note("还没有排除的视频。"));
             foreach (var file in files)
             {
                 string path = DisplayPath(file.Kind, file.Path);
                 var card = Card(Path.GetFileName(path), $"{(file.SourceName == "@direct" ? "本地文件" : file.SourceName)} · {path}", "eye-off");
                 ActionButton(card, "恢复到媒体库", () => RestoreFile(file), "rotate-ccw");
+            }
+            var sources = store.Sources().ToDictionary(source => source.Id);
+            foreach (var rule in rules)
+            {
+                string path = rule.Path.Length == 0 ? "媒体源根目录" : DisplayPath(rule.Kind, rule.Path);
+                var card = Card(path, $"{rule.SourceName} · {rule.Reason}", "eye-off");
+                if (rule.Reason == ".nomedia")
+                    card.Children.Add(Note("移除媒体目录里的 .nomedia 文件后重新扫描。"));
+                else if (rule.Directory && sources.TryGetValue(rule.SourceId, out var source))
+                    ActionButton(card, "纳入此目录并重扫", () => IncludeScanDirectory(source, rule.Path), "rotate-ccw").IsEnabled = !Active(source.Id);
+                else if (sources.TryGetValue(rule.SourceId, out source))
+                    ActionButton(card, "调整媒体源扫描设置", () => ConfigureSource(source), "settings-2").IsEnabled = !Active(source.Id);
             }
             return;
         }
@@ -537,6 +553,14 @@ public partial class MainWindow : Window
                 ActionButton(buttons, "扫描", () => StartScan(source), "refresh-cw").IsEnabled = !Active(source.Id);
                 if (source.MetadataEnabled)
                     ActionButton(buttons, "更新资料", () => StartMetadata(source), "download").IsEnabled = !Active(source.Id);
+                if (source.MetadataEnabled && store.PendingMetadataFor(source.Id).Count > 0)
+                    ActionButton(buttons, "重试待处理资料", () => RetryMetadata(source), "rotate-ccw").IsEnabled = !Active(source.Id);
+                if (store.IncludedDirectories(source.Id).Length > 0)
+                    ActionButton(buttons, "重置目录纳入例外", () =>
+                    {
+                        store.ResetIncludedDirectories(source);
+                        StartScan(source);
+                    }, "rotate-ccw").IsEnabled = !Active(source.Id);
                 ActionButton(buttons, "编辑与重试", () => ConfigureSource(source), "square-pen").IsEnabled = !Active(source.Id);
                 ActionButton(buttons, "移除连接", () =>
                 {
@@ -549,16 +573,24 @@ public partial class MainWindow : Window
             }
             return;
         }
-        Caption.Text = "查看本次运行的扫描、资料获取和错误。";
+        Caption.Text = "查看扫描、资料更新和可重试的条目。";
         if (tasks.Count == 0) Management.Children.Add(Note("当前没有扫描任务。"));
         foreach (var task in tasks.Values.Reverse())
         {
             var card = Card(task.Source.Name, TaskSummary(task), "activity");
+            task.Summary = card.Children.OfType<TextBlock>().Last();
             if (task.Error != null) card.Children.Add(Note(task.Error));
             var actions = new WrapPanel();
             card.Children.Add(actions);
             if (!task.Done) ActionButton(actions, "取消", task.Cancel.Cancel, "x");
-            else ActionButton(actions, "重新扫描", () => StartScan(task.Source), "refresh-cw");
+            else
+            {
+                ActionButton(actions, "查看任务明细", () => ShowTaskDetails(task), "list");
+                if (task.Results.Any(x => x.Retry))
+                    ActionButton(actions, "重试失败项", () => RetryMetadata(task.Source, task.Results.Where(x => x.Retry)
+                        .Select(x => x.AssetId!).ToHashSet()), "rotate-ccw");
+                ActionButton(actions, "重新扫描", () => StartScan(task.Source), "refresh-cw");
+            }
         }
     }
 
@@ -599,6 +631,7 @@ public partial class MainWindow : Window
         Check(preferences, "自动跳过片尾", settings.AutoCredits, value => SaveSettings(settings with { AutoCredits = value }));
         Check(preferences, "自然播放结束后倒计时进入下一集", settings.AutoNext, value => SaveSettings(settings with { AutoNext = value }));
         Check(preferences, "启动时扫描，此后每 6 小时扫描", settings.AutoScan, value => SaveSettings(settings with { AutoScan = value }));
+        ShowDanmuSettings();
         var metadata = Card("TMDB", "This product uses the TMDB API but is not endorsed or certified by TMDB.", "key-round");
         var password = new PasswordBox { MaxLength = 1200 };
         SourceDialog.Field(metadata, "TMDB Read Access Token", password);
@@ -638,6 +671,45 @@ public partial class MainWindow : Window
             }
             catch (IOException) { SetStatus("无法写入备份，请确认选择了新位置且有写入权限。"); }
         }, "save");
+    }
+
+    private void ShowDanmuSettings()
+    {
+        var card = Card("弹幕", "填写弹幕服务的部署根地址，可包含令牌路径。启用自动匹配后，播放时会向该服务发送片名、年份和季集信息。", "captions");
+        var address = new TextBox { MaxLength = 1200 };
+        var status = Note("");
+        try { address.Text = WindowsCredentials.Read(DanmuService.Credential)?.Password ?? ""; }
+        catch (Win32Exception) { status.Text = "无法读取已保存的弹幕服务地址。"; }
+        SourceDialog.Field(card, "弹幕服务器 API 地址", address);
+        Check(card, "自动匹配并加载弹幕", settings.AutoDanmu, value => SaveSettings(settings with { AutoDanmu = value }));
+        ActionButton(card, "保存地址", () =>
+        {
+            try
+            {
+                string value = address.Text.Trim();
+                if (value.Length == 0)
+                {
+                    WindowsCredentials.Delete(DanmuService.Credential);
+                    status.Text = "已清除弹幕服务器地址。";
+                }
+                else
+                {
+                    _ = new DanmuService(value);
+                    WindowsCredentials.Write(DanmuService.Credential, new Secret("Muqi", value));
+                    status.Text = "已保存弹幕服务器地址。";
+                }
+            }
+            catch (Exception error) when (error is Win32Exception or ArgumentException) { status.Text = error.Message; }
+        }, "save");
+        card.Children.Add(status);
+    }
+
+    private DanmuPlayback DanmuFor(Asset asset)
+    {
+        string? address = null;
+        try { address = WindowsCredentials.Read(DanmuService.Credential)?.Password; }
+        catch (Win32Exception) { }
+        return new(asset.Title, settings.AutoDanmu && !string.IsNullOrWhiteSpace(address) ? DanmuMatch.For(asset) : null, address);
     }
 
     private StackPanel Card(string title, string info, string? icon = null)
@@ -733,74 +805,6 @@ public partial class MainWindow : Window
 
     private bool Active(string source) => tasks.TryGetValue(source, out var task) && !task.Done;
 
-    private void StartMetadata(MediaSource source)
-    {
-        if (exiting || !source.MetadataEnabled || Active(source.Id)) return;
-        var task = new ScanTask(source, CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token));
-        tasks[source.Id] = task;
-        task.Execution = RunMetadataAsync(task);
-    }
-
-    private async Task RunMetadataAsync(ScanTask task)
-    {
-        try
-        {
-            await ScrapeAsync(task, true, task.Cancel.Token);
-            task.State = task.Error == null ? "资料已更新" : "部分资料待更新";
-        }
-        catch (OperationCanceledException)
-        {
-            task.State = task.Cancel.IsCancellationRequested ? "已取消" : "资料请求超时";
-        }
-        catch (Exception error) when (error is IOException or HttpRequestException or System.Text.Json.JsonException or Win32Exception)
-        {
-            task.State = "资料获取中断";
-            task.Error = error is IOException ? error.Message : "无法访问 TMDB，请稍后重试。";
-        }
-        finally { CompleteTask(task); }
-    }
-
-    private async Task ScrapeAsync(ScanTask task, bool force, CancellationToken ct)
-    {
-        task.State = "正在获取海报与资料";
-        ScanChanged(task);
-        if (WindowsCredentials.Read(TmdbClient.Credential) is null)
-        {
-            task.Error = "请在设置保存 TMDB Read Access Token。";
-            return;
-        }
-        var last = System.Diagnostics.Stopwatch.StartNew();
-        foreach (var asset in store.Assets("", "联网资料", task.Source.Id, force))
-        {
-            ct.ThrowIfCancellationRequested();
-            if (store.IsExcluded(task.Source, asset.Path)) continue;
-            var result = asset.ProviderId is int id
-                ? await tmdb.DetailAsync(asset.Parsed, id, ct)
-                : await tmdb.SelectAutomaticAsync(asset, ct);
-            if (result?.Details is not { } details || !store.SaveScrapedMetadata(asset, result)) continue;
-            task.Matched++;
-            try
-            {
-                var pictures = await tmdb.FetchArtworkAsync(details, artwork, ct);
-                store.SaveArtwork(asset, result.Id, pictures);
-                if (pictures.PosterPath != null && pictures.PosterKey == null ||
-                    pictures.BackdropPath != null && pictures.BackdropKey == null)
-                    task.Error = "已保存文字资料，部分海报不可用。请检查 Windows 代理设置和图片服务连接。";
-            }
-            catch (Exception error) when (error is IOException or HttpRequestException or System.Text.Json.JsonException ||
-                error is OperationCanceledException && !ct.IsCancellationRequested)
-            {
-                task.Error = "已保存文字资料，部分海报无法下载。请检查 Windows 代理设置和图片服务连接。";
-            }
-            if (last.ElapsedMilliseconds >= 700)
-            {
-                ScanChanged(task);
-                await Dispatcher.Yield(DispatcherPriority.Background);
-                last.Restart();
-            }
-        }
-    }
-
     private void StartScan(MediaSource source)
     {
         if (exiting || Active(source.Id)) return;
@@ -814,6 +818,7 @@ public partial class MainWindow : Window
         string generation = Guid.NewGuid().ToString();
         bool entered = false, started = false;
         var covered = new HashSet<string>(StringComparer.Ordinal);
+        var excluded = new List<ScanExclusion>();
         var ct = task.Cancel.Token;
         var source = task.Source;
         var last = System.Diagnostics.Stopwatch.StartNew();
@@ -827,7 +832,8 @@ public partial class MainWindow : Window
             task.State = "正在扫描";
             await using (var child = await ChildHost.StartAsync("SourceHost", ct))
             {
-                await child.Channel.SendAsync("source", new SourceRequest(source, "scan"), ct);
+                await child.Channel.SendAsync("source", new SourceRequest(source, "scan",
+                    IncludedDirectories: store.IncludedDirectories(source.Id)), ct);
                 while (true)
                 {
                     using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -838,12 +844,30 @@ public partial class MainWindow : Window
                     if (frame.Type != "batch") throw new IOException("媒体源宿主返回了未知消息。");
                     var batch = HostChannel.Payload<DirectoryBatch>(frame);
                     ct.ThrowIfCancellationRequested();
+                    string directory = batch.Directory.Length == 0 ? "媒体源根目录" : DisplayPath(source.Kind, batch.Directory);
+                    if (batch.IgnoreReason is { } reason)
+                    {
+                        excluded.Add(new(batch.Directory, true, reason, ""));
+                        task.Notices.Add($"{directory} · 已排除 · {reason}");
+                        task.ExcludedDirectories++;
+                    }
                     if (batch.Entries.Length > 0)
                     {
-                        task.Files += store.Index(source, generation, batch);
+                        foreach (var entry in batch.Entries)
+                            if (entry.IgnoreReason is { } fileReason)
+                                excluded.Add(new(entry.Path, false, fileReason, batch.Directory));
+                        int indexed = store.Index(source, generation, batch);
+                        task.Found += batch.Entries.Length;
+                        task.Files += indexed;
+                        task.ExcludedFiles += batch.Entries.Length - indexed;
                     }
                     if (batch.Complete) covered.Add(batch.Directory);
-                    if (batch.Error != null) { task.Failures++; task.Error = batch.Error; }
+                    if (batch.Error != null)
+                    {
+                        task.Failures++;
+                        task.Notices.Add($"{directory} · 读取失败 · {batch.Error}");
+                        task.Error = batch.Error;
+                    }
                     if (last.ElapsedMilliseconds >= 700)
                     {
                         ScanChanged(task);
@@ -853,22 +877,28 @@ public partial class MainWindow : Window
                 }
             }
 
-            store.EndScan(source.Id, generation, task.Failures == 0 ? "Completed" : "PartialFailed", covered);
+            store.EndScan(source.Id, generation, task.Failures == 0 ? "Completed" : "PartialFailed", covered, excluded);
             started = false;
             store.Health(source.Id, task.Failures == 0 ? "Online" : covered.Count > 0 ? "Degraded" : "Offline");
             scanWorkers.Release();
             entered = false;
-            if (source.MetadataEnabled && task.Files > 0) await ScrapeAsync(task, false, ct);
-            task.State = task.Failures == 0 && task.Error == null ? "已完成" : "部分失败";
+            if (source.MetadataEnabled && (task.Files > 0 || store.PendingMetadataFor(source.Id).Count > 0))
+                await ScrapeAsync(task, false, null, ct);
+            task.State = task.Failures == 0 ? MetadataState(task, "扫描已完成") : "部分目录扫描失败";
         }
         catch (OperationCanceledException)
         {
             task.State = ct.IsCancellationRequested ? "已取消" : "超时";
             if (started) EndFailedScan(source, generation, task.State, task);
         }
+        catch (TmdbAuthException error)
+        {
+            task.State = "资料授权需要处理";
+            task.Error = error.Message;
+        }
         catch (Exception error) when (error is IOException or HttpRequestException or System.Text.Json.JsonException or Win32Exception)
         {
-            task.State = started ? "扫描失败" : "资料获取中断";
+            task.State = started ? "扫描失败" : "无法保存资料";
             task.Error = error is EndOfStreamException ? "媒体源宿主已退出。" : error is IOException ? error.Message : "服务暂时不可用。";
             if (started)
             {
@@ -900,6 +930,9 @@ public partial class MainWindow : Window
     {
         if (exiting) return;
         SetStatus($"{task.Source.Name} · {TaskSummary(task)}");
+        TaskDetailsButton.Visibility = task.Done ? Visibility.Visible : Visibility.Collapsed;
+        TaskDetailsButton.Tag = task;
+        if (task.Summary != null) task.Summary.Text = TaskSummary(task);
         if (Page == "设置") return;
         if (Page == "剧集" && !task.Done) return;
         if (Page == "任务" && !task.Done && Management.Children.Count > 0)
@@ -910,8 +943,14 @@ public partial class MainWindow : Window
         Refresh();
     }
 
-    private static string TaskSummary(ScanTask task) =>
-        $"{task.State} · 已索引 {task.Files:N0} · 已匹配 {task.Matched:N0} · 目录失败 {task.Failures:N0}";
+    private static string TaskSummary(ScanTask task)
+    {
+        string scan = task.IsScan ? $" · 发现 {task.Found:N0} · 入库 {task.Files:N0} · 排除 {task.ExcludedDirectories:N0} 个目录、{task.ExcludedFiles:N0} 个文件 · 目录失败 {task.Failures:N0}" : "";
+        if (task.Total == null) return task.State + scan;
+        string counts = string.Join(" · ", Enum.GetValues<MetadataResultKind>()
+            .Select(kind => $"{ResultLabel(kind)} {task.Counts[(int)kind]:N0}"));
+        return $"{task.State}{scan}\n{counts} · 图片警告 {task.PictureWarnings:N0} · 未处理 {task.Total - task.Results.Count:N0}";
+    }
 
     private async void OpenFile(object sender, RoutedEventArgs e)
     {
@@ -1107,7 +1146,10 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog() != true) return;
         try
         {
-            store.Correct(row.Asset, dialog.SelectedTitle, dialog.SelectedOverview, dialog.Provider, dialog.Details);
+            if (dialog.CoordinatesOnly && dialog.Coordinates is { } confirmed)
+                store.ConfirmCoordinates(row.Asset, confirmed);
+            else
+                store.Correct(row.Asset, dialog.SelectedTitle, dialog.SelectedOverview, dialog.Provider, dialog.Details, dialog.Coordinates);
             if (dialog.Details != null) StartMetadata(row.Source);
             Refresh();
         }
@@ -1251,7 +1293,7 @@ public partial class MainWindow : Window
             var request = new PlayerRequest(session, lease, title, start,
                 store.Segments(asset).ToArray(), settings.AutoIntro, settings.AutoCredits, settings.NativeLibrary,
                 settings.ShowSkipButton, settings.Volume, settings.Theme, adjacent.Previous != null, adjacent.Next != null,
-                Environment.ProcessId);
+                Environment.ProcessId, DanmuFor(asset));
             deadline.Token.ThrowIfCancellationRequested();
             WindowFrame.AllowForeground(player.ProcessId);
             if (IsVisible)
@@ -1366,16 +1408,25 @@ public partial class MainWindow : Window
         "Online" => "在线", "Offline" => "离线", "Degraded" => "部分可访问", _ => "未检测"
     };
 
-    private sealed class ScanTask(MediaSource source, CancellationTokenSource cancel)
+    private sealed class ScanTask(MediaSource source, CancellationTokenSource cancel, bool isScan = true)
     {
         public MediaSource Source { get; } = source;
         public CancellationTokenSource Cancel { get; } = cancel;
         public Task Execution { get; set; } = Task.CompletedTask;
         public string State { get; set; } = "等待扫描";
         public string? Error { get; set; }
+        public bool IsScan { get; } = isScan;
+        public int Found { get; set; }
         public int Files { get; set; }
-        public int Matched { get; set; }
+        public int ExcludedDirectories { get; set; }
+        public int ExcludedFiles { get; set; }
         public int Failures { get; set; }
+        public int? Total { get; set; }
+        public int PictureWarnings { get; set; }
+        public List<string> Notices { get; } = [];
+        public List<MetadataResult> Results { get; } = [];
+        public int[] Counts { get; } = new int[Enum.GetValues<MetadataResultKind>().Length];
+        public TextBlock? Summary { get; set; }
         public bool Done { get; set; }
     }
 

@@ -44,6 +44,11 @@ internal sealed class FileSource
         {
             var flags = file.Attributes;
             bool folder = flags.HasFlag(FileAttributes.Directory);
+            if (!folder && file.Name.Equals(".nomedia", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return new(Path.GetRelativePath(root, file.FullName), file.Name, 0, 0, null, null);
+                continue;
+            }
             bool placeholder = (flags & Recall) != 0;
             if ((flags & (FileAttributes.Hidden | FileAttributes.System)) != 0 ||
                 (flags.HasFlag(FileAttributes.ReparsePoint) && (folder || !placeholder || file.LinkTarget != null))) continue;
