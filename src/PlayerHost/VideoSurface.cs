@@ -6,7 +6,7 @@ namespace Muqi.PlayerHost;
 
 internal sealed class VideoSurface : HwndHost
 {
-    private const int LeftDown = 0x0201, LeftDoubleClick = 0x0203;
+    private const int LeftDown = 0x0201, LeftDoubleClick = 0x0203, RightUp = 0x0205;
     private readonly MouseHook callback;
     private nint hook;
     private uint videoThread;
@@ -19,6 +19,7 @@ internal sealed class VideoSurface : HwndHost
     public VideoSurface() => callback = ObserveVideoMouse;
     public nint VideoHandle { get; private set; }
     public event Action? DoubleClicked;
+    public event Action? RightClicked;
 
     public void ClipAround(params FrameworkElement[] elements)
     {
@@ -38,6 +39,14 @@ internal sealed class VideoSurface : HwndHost
     {
         base.OnWindowPositionChanged(bounds);
         UpdateRegion();
+    }
+
+    protected override nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        if (msg != RightUp) return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
+        handled = true;
+        Dispatcher.BeginInvoke(() => RightClicked?.Invoke());
+        return 0;
     }
 
     private void UpdateRegion()
@@ -109,15 +118,21 @@ internal sealed class VideoSurface : HwndHost
     {
         if (hook != 0) UnhookWindowsHookEx(hook);
         hook = 0;
+        lastClick = 0;
     }
 
     private nint ObserveVideoMouse(int code, nint message, nint data)
     {
-        if (code == 0 && message is LeftDown or LeftDoubleClick)
+        if (code == 0 && message is LeftDown or LeftDoubleClick or RightUp)
         {
             var mouse = Marshal.PtrToStructure<MouseInput>(data);
             if (IsChild(VideoHandle, mouse.Window))
             {
+                if (message == RightUp)
+                {
+                    Dispatcher.BeginInvoke(() => RightClicked?.Invoke());
+                    return 1;
+                }
                 long now = Environment.TickCount64;
                 bool doubled = message == LeftDoubleClick || (lastClick != 0 && now - lastClick <= GetDoubleClickTime() &&
                     Math.Abs(mouse.Point.X - lastPoint.X) <= GetSystemMetrics(36) / 2 &&

@@ -3,10 +3,16 @@ namespace Muqi.Domain;
 public static class Matching
 {
     public static (double Score, double Title, double Context, bool YearConflict) Score(
-        MediaName parsed, string title, string original, int? year, string? folder)
+        MediaName parsed, string title, string original, int? year, string? folder, IEnumerable<string>? aliases = null)
     {
         double t = Math.Max(Similarity(parsed.Title, title), Similarity(parsed.Title, original));
-        double c = string.IsNullOrWhiteSpace(folder) ? .5 : Math.Max(Similarity(folder, title), Similarity(folder, original));
+        bool hasContext = !string.IsNullOrWhiteSpace(folder);
+        double c = hasContext ? Math.Max(Similarity(folder!, title), Similarity(folder!, original)) : .5;
+        foreach (string alias in aliases ?? [])
+        {
+            t = Math.Max(t, Similarity(parsed.Title, alias));
+            if (hasContext) c = Math.Max(c, Similarity(folder!, alias));
+        }
         bool conflict = parsed.Year is int a && year is int b && Math.Abs(a - b) > 1;
         if (parsed.Year is not int expected) return (.8 * t + .2 * c, t, c, false);
         double y = year == expected ? 1 : year is int candidate && Math.Abs(candidate - expected) == 1 ? .6 : 0;

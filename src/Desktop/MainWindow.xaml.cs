@@ -107,6 +107,12 @@ public partial class MainWindow : Window
 
     private void WindowKey(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.Escape && marqueeActive)
+        {
+            CancelMediaMarquee();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.Escape && seriesAnchor != null)
         {
             ShowSeriesGallery();
@@ -135,6 +141,7 @@ public partial class MainWindow : Window
         SourceShortcuts.Visibility = Visibility.Visible;
         if (manage)
         {
+            gallerySelectionScope = null;
             RefreshSeasonDetails(null);
             episodePreviews.Suspend(true);
             LayoutButton.Visibility = Visibility.Collapsed;
@@ -204,11 +211,23 @@ public partial class MainWindow : Window
         var view = new ListCollectionView(displayed);
         if (query.Length == 0 && page == "首页")
             view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(MediaRow.HomeSection)));
+        var scope = (page, query, seriesKey, selectedSeason, current);
+        var selectedKeys = gallerySelectionScope == scope
+            ? MediaList.SelectedItems.OfType<MediaRow>().Select(MediaSelectionKey).ToHashSet() : [];
+        gallerySelectionScope = scope;
+        ResetMediaMarquee(refreshSelection: false);
+        rebuildingGallery = true;
+        MediaList.SelectionMode = SupportsBatch(page) ? SelectionMode.Extended : SelectionMode.Single;
         MediaList.ItemsSource = view;
         MediaList.SelectedItem = displayed.FirstOrDefault(row => previousSeries != null && row.Series?.Key == previousSeries)
             ?? displayed.FirstOrDefault(row => row.Asset.Id == previous) ?? displayed.FirstOrDefault();
-        if (MediaList.SelectedItem == null) Describe(null);
-        RefreshSeasonDetails(Selected);
+        if (selectedKeys.Count > 0 && SupportsBatch(page))
+        {
+            var restored = displayed.Where(row => selectedKeys.Contains(MediaSelectionKey(row))).ToArray();
+            if (restored.Length > 0) ApplyMediaSelection(restored);
+        }
+        rebuildingGallery = false;
+        RefreshAssetSelection();
         bool emptyHome = home && count == 0;
         EmptyHome.Visibility = emptyHome ? Visibility.Visible : Visibility.Collapsed;
         LibraryPane.Visibility = emptyHome ? Visibility.Collapsed : Visibility.Visible;
@@ -243,7 +262,8 @@ public partial class MainWindow : Window
 
     private void OpenSeries(MediaRow row)
     {
-        if (row.Asset.Parsed.Kind != LibraryKind.Tv || store.SeriesKey(row.Asset.Id) is not { } key) return;
+        if (row.Asset.Parsed.Kind != LibraryKind.Tv || row.Asset.ProviderId == null ||
+            store.SeriesKey(row.Asset.Id) is not { } key) return;
         seriesGalleryPage = Page == "剧集" ? galleryPage : 0;
         Navigation.SelectedItem = Navigation.Items.OfType<ListBoxItem>().First(item => Equals(item.Tag, "剧集"));
         seriesAnchor = row.Asset.Id;
@@ -293,12 +313,20 @@ public partial class MainWindow : Window
         public override string ToString() => Label;
     }
 
-    private async void AssetSelection(object sender, SelectionChangedEventArgs e)
+    private void AssetSelection(object sender, SelectionChangedEventArgs e)
+    {
+        if (rebuildingGallery) return;
+        if (marqueeStart.HasValue) selectionDeferred = true;
+        else RefreshAssetSelection();
+    }
+
+    private async void RefreshAssetSelection()
     {
         detailStop?.Cancel();
+        UpdateBatchCommands();
         var row = Selected;
         Describe(row);
-        if (row != null) RefreshSeasonDetails(row);
+        RefreshSeasonDetails(row);
         RefreshRottenRatings(row);
         if (exiting || row == null || row.Asset.Missing || row.Asset.Placeholder ||
             row.Source.Kind == SourceKind.WebDav || store.SidecarChecked(row.Asset)) return;
@@ -453,7 +481,7 @@ public partial class MainWindow : Window
             DetailEpisode.Text = row.EpisodeTitle == row.EpisodeNumber ? heading : $"{heading} · {row.EpisodeTitle}";
         }
         RestartButton.Visibility = WatchButton.Visibility = seriesCover ? Visibility.Collapsed : Visibility.Visible;
-        EpisodesButton.Visibility = row.Asset.Parsed.Kind == LibraryKind.Tv && Page != "剧集"
+        EpisodesButton.Visibility = row.Asset.Parsed.Kind == LibraryKind.Tv && row.Asset.ProviderId != null && Page != "剧集"
             ? Visibility.Visible : Visibility.Collapsed;
         bool hasRating = details?.Rating is >= 0 and <= 10 && details.Votes is > 0;
         DetailRatingChip.Visibility = hasRating ? Visibility.Visible : Visibility.Collapsed;
@@ -471,7 +499,7 @@ public partial class MainWindow : Window
         if (details?.Genres is { Length: > 0 } genres) facts.Add(string.Join(" / ", genres));
         if (row.Asset.Missing || row.Source.Health == "Offline") facts.Add("不可用");
         else if (row.Asset.Placeholder) facts.Add("云盘占位");
-        if (!seriesCover && !row.Asset.Matched) facts.Add("待确认");
+        if (!seriesCover && row.Asset.ProviderId == null) facts.Add("待确认");
         DetailMeta.Text = string.Join("  ·  ", facts);
         var credits = new List<string>();
         if (details?.OriginalTitle is { Length: > 0 } original && original != row.Title) credits.Add(original);
@@ -1058,13 +1086,19 @@ public partial class MainWindow : Window
     }
     private async void MediaKey(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && Selected is { } row) { e.Handled = true; await OpenSelectedAsync(row); }
+        if (e.Key == Key.Enter && MediaList.SelectedItems.Count == 1 && Selected is { } row)
+        { e.Handled = true; await OpenSelectedAsync(row); }
     }
 
     private void OpenMediaMenu(object sender, ContextMenuEventArgs e)
     {
         if (sender is not ListBoxItem { DataContext: MediaRow row, ContextMenu: { } menu }) return;
         menu.Items.Clear();
+        if (SupportsBatch(Page) && MediaList.SelectedItems.Contains(row) && MediaList.SelectedItems.Count > 1)
+        {
+            PopulateBatchMenu(menu);
+            return;
+        }
         if (row.Series != null)
         {
             Add("查看分集", () => OpenSeries(row));
@@ -1229,7 +1263,8 @@ public partial class MainWindow : Window
                     SetStatus("播放已结束。");
                     if (!settings.AutoNext) return;
                     target = AdjacentEpisodes(row).Next;
-                    if (target == null || !await ConfirmNextEpisodeAsync(target, prepare)) return;
+                    if (target == null || playerHost is not { } player ||
+                        !await ConfirmNextEpisodeAsync(target, player, prepare)) return;
                 }
                 else return;
 
@@ -1240,6 +1275,9 @@ public partial class MainWindow : Window
         catch (IOException error) { if (!prepare.IsCancellationRequested) SetStatus(error.Message); }
         finally
         {
+            var player = playerHost;
+            playerHost = null;
+            if (player != null) await player.DisposeAsync();
             previewPlayback = false;
             if (!exiting)
             {
@@ -1283,8 +1321,7 @@ public partial class MainWindow : Window
                 if (row.Source.Kind == SourceKind.WebDav) throw new IOException("媒体版本已更改，请重新扫描。");
                 asset = store.ConfirmVersion(asset, lease.Version);
             }
-            await using var player = await ChildHost.StartAsync("PlayerHost", deadline.Token);
-            playerHost = player;
+            var player = playerHost ??= await ChildHost.StartAsync("PlayerHost", deadline.Token);
             string session = Guid.NewGuid().ToString();
             store.BeginPlayback(asset, session);
             long start = restart ? 0 : store.GetProgress(asset)?.Resume ?? 0;
@@ -1293,7 +1330,7 @@ public partial class MainWindow : Window
             var request = new PlayerRequest(session, lease, title, start,
                 store.Segments(asset).ToArray(), settings.AutoIntro, settings.AutoCredits, settings.NativeLibrary,
                 settings.ShowSkipButton, settings.Volume, settings.Theme, adjacent.Previous != null, adjacent.Next != null,
-                Environment.ProcessId, DanmuFor(asset));
+                Environment.ProcessId, DanmuFor(asset), KeepWindowOnEnd: settings.AutoNext && adjacent.Next != null);
             deadline.Token.ThrowIfCancellationRequested();
             WindowFrame.AllowForeground(player.ProcessId);
             if (IsVisible)
@@ -1308,6 +1345,7 @@ public partial class MainWindow : Window
                 var frame = await player.Channel.ReadAsync(CancellationToken.None);
                 if (frame.Type != "player") continue;
                 var update = HostChannel.Payload<PlayerUpdate>(frame);
+                if (update.Session != session) continue;
                 try { if (!store.SavePlayback(asset, update)) continue; }
                 catch (IOException) { SetStatus("无法写入观看进度，请检查磁盘空间。"); }
                 var updatedSettings = settings;
@@ -1334,17 +1372,28 @@ public partial class MainWindow : Window
         {
             if (!prepare.IsCancellationRequested) SetStatus(error is IOException ? error.Message : "无法启动播放宿主。");
         }
-        finally { playerHost = null; }
         return (false, null);
     }
 
-    private async Task<bool> ConfirmNextEpisodeAsync(Asset next, CancellationToken prepare)
+    private async Task<bool> ConfirmNextEpisodeAsync(Asset next, ChildHost player, CancellationToken prepare)
+    {
+        using var countdown = CancellationTokenSource.CreateLinkedTokenSource(prepare);
+        var playerExit = player.WaitForExitAsync(countdown.Token);
+        var confirmation = CountDownAsync(next, countdown.Token);
+        if (await Task.WhenAny(playerExit, confirmation) == playerExit) await countdown.CancelAsync();
+        bool confirmed = await confirmation;
+        await countdown.CancelAsync();
+        return confirmed && !playerExit.IsCompletedSuccessfully;
+    }
+
+    private async Task<bool> CountDownAsync(Asset next, CancellationToken prepare)
     {
         using var countdown = CancellationTokenSource.CreateLinkedTokenSource(prepare);
         var choice = new Window
         {
             Title = "下一集", Width = 390, SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterScreen, Style = (Style)FindResource(typeof(Window))
+            WindowStartupLocation = WindowStartupLocation.CenterScreen, Style = (Style)FindResource(typeof(Window)),
+            Topmost = true
         };
         var panel = new StackPanel { Margin = new Thickness(18) };
         choice.ResizeMode = ResizeMode.NoResize;
@@ -1475,7 +1524,7 @@ public partial class MainWindow : Window
                 if (Asset.Parsed.Edition is { } edition) items.Add(edition);
                 if (Asset.Parsed.Quality is { } quality) items.Add(quality);
                 if (Continuing) items.Add("继续观看");
-                if (!Asset.Matched) items.Add("待确认");
+                if (Asset.ProviderId == null) items.Add("待确认");
                 if (Asset.Missing || Source.Health == "Offline") items.Add("不可用");
                 if (Asset.Placeholder) items.Add("云盘占位");
                 items.Add(Source.Name == "@direct" ? "本地文件" : Source.Name);

@@ -1,4 +1,4 @@
-# 栖幕 Muqi v0.1.3 Windows 11 x64 便携包
+# 栖幕 Muqi v{{Version}} Windows 11 x64 便携包
 
 将 ZIP 完整解压到同一个目录，双击 `Muqi.exe`。使用前请安装 x64 版 .NET 10 Desktop Runtime 和 ASP.NET Core Runtime。SQLite 使用 Windows 自带的 `winsqlite3.dll`。 [Microsoft .NET 10 下载页](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
 

@@ -28,14 +28,14 @@ internal sealed class PlayerWindow : Window
     private static readonly DrawingImage PlayThumbnail = ThumbnailIcon("play");
     private static readonly DrawingImage PauseThumbnail = ThumbnailIcon("pause");
     private readonly HostChannel channel;
-    private readonly PlayerRequest request;
+    private PlayerRequest request;
     private readonly VideoSurface surface = new() { Focusable = false };
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
-    private readonly WatchTracker watch = new();
+    private WatchTracker watch = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly List<Segment> segments;
     private readonly HashSet<string> autoUsed = [];
-    private readonly SegmentPrompt prompt = new();
+    private SegmentPrompt prompt = new();
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
     private readonly TextBlock timecode = new() { Text = "00:00", FontFamily = new FontFamily("Cascadia Mono, Consolas"),
         FontSize = 12, VerticalAlignment = VerticalAlignment.Center, MinWidth = 48, TextAlignment = TextAlignment.Right };
@@ -50,6 +50,7 @@ internal sealed class PlayerWindow : Window
     private readonly Appearance appearance;
     private readonly Border statusCard;
     private readonly Border titleCard, osdCard;
+    private readonly TextBlock titleText;
     private readonly IconGlyph osdGlyph;
     private readonly TextBlock osdText;
     private readonly Button closeButton;
@@ -80,7 +81,7 @@ internal sealed class PlayerWindow : Window
     private int poll;
     private ContextMenu? currentMenu;
     private Task latestUpdate = Task.CompletedTask;
-    private EpisodeDirection? episodeChange;
+    private bool awaitingEpisode;
     private readonly DispatcherTimer danmuTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
     private DanmuOverlay? danmu;
     private CancellationTokenSource? danmuLookup;
@@ -124,6 +125,13 @@ internal sealed class PlayerWindow : Window
             ToggleFullscreen();
         }
         surface.DoubleClicked += ToggleFromVideo;
+        surface.RightClicked += () => { if (!closing) SettingsMenu(atPointer: true); };
+        panel.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            if (closing) return;
+            e.Handled = true;
+            SettingsMenu(atPointer: true);
+        };
         video.PreviewMouseLeftButtonDown += (_, e) =>
         {
             if (e.ClickCount != 2) return;
@@ -222,7 +230,7 @@ internal sealed class PlayerWindow : Window
         audio = ControlButton(strip, "音轨", "audio-lines", () => TrackMenu("audio"));
         subtitles = ControlButton(strip, "字幕", "captions", () => TrackMenu("sub"));
         chaptersButton = ControlButton(strip, "章节", "list-video", ChaptersMenu);
-        settingsButton = ControlButton(strip, "播放设置", "settings-2", SettingsMenu);
+        settingsButton = ControlButton(strip, "播放设置", "settings-2", () => SettingsMenu());
         fullscreenButton = ControlButton(strip, "全屏", "maximize", ToggleFullscreen);
 
         // Overlay layer: fullscreen title/close pills, transient feedback and segment prompts.
@@ -232,7 +240,7 @@ internal sealed class PlayerWindow : Window
             Padding = new Thickness(14, 7, 16, 7), Visibility = Visibility.Collapsed };
         titleCard.SetResourceReference(Border.BackgroundProperty, "Panel");
         titleCard.SetResourceReference(Border.BorderBrushProperty, "LineSoft");
-        var titleText = new TextBlock { Text = request.Title, FontSize = 13, FontWeight = FontWeights.SemiBold,
+        titleText = new TextBlock { Text = request.Title, FontSize = 13, FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center, MaxWidth = 620, TextTrimming = TextTrimming.CharacterEllipsis };
         titleText.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
         titleCard.Child = titleText;
@@ -306,7 +314,7 @@ internal sealed class PlayerWindow : Window
         timeline.SizeChanged += (_, _) => DrawChapters();
         timer.Tick += (_, _) => Tick();
         danmuTimer.Tick += (_, _) => DrawDanmu();
-        Loaded += (_, _) => { Activate(); Keyboard.Focus(panel); Open(); };
+        Loaded += (_, _) => { Activate(); Keyboard.Focus(panel); Open(); _ = WatchDesktopAsync(); };
         Closing += CloseGracefully;
         Closed += (_, _) => appearance.Dispose();
         ShowStatus("正在打开媒体…");
@@ -326,6 +334,14 @@ internal sealed class PlayerWindow : Window
         if (!available) button.ToolTip = $"{title}当前不可用";
         ToolTipService.SetShowOnDisabled(button, true);
         return button;
+    }
+
+    private void SetEpisodeButtons(bool previous, bool next)
+    {
+        previousEpisode.IsEnabled = previous;
+        nextEpisode.IsEnabled = next;
+        previousEpisode.ToolTip = previous ? "上一集" : "上一集当前不可用";
+        nextEpisode.ToolTip = next ? "下一集" : "下一集当前不可用";
     }
 
     private static ThumbButtonInfo ThumbnailButton(Button control, DrawingImage icon, Action action)
@@ -387,12 +403,10 @@ internal sealed class PlayerWindow : Window
             if (!mpv.Command("loadfile", address, "replace")) throw new IOException("无法打开媒体。");
             openingAt = clock.ElapsedMilliseconds;
             timer.Start();
-            _ = WatchDesktopAsync();
         }
         catch (Exception error) when (error is IOException or EntryPointNotFoundException or BadImageFormatException)
         {
             Failed(error is IOException ? error.Message : "当前 libmpv 构建不兼容。");
-            _ = WatchDesktopAsync();
         }
     }
 
@@ -403,13 +417,44 @@ internal sealed class PlayerWindow : Window
             while (!closing)
             {
                 var frame = await channel.ReadAsync(CancellationToken.None);
+                if (closing) return;
                 if (frame.Type == "stop") break;
+                if (frame.Type == "play" && awaitingEpisode) OpenNext(HostChannel.Payload<PlayerRequest>(frame));
                 if (frame.Type == "show-skip") SetSkipPrompt(HostChannel.Payload<bool>(frame), false);
                 if (frame.Type == "theme") appearance.Set(HostChannel.Payload<ThemePreference>(frame));
             }
         }
         catch (IOException) { }
         if (!closing) Close();
+    }
+
+    private void OpenNext(PlayerRequest next)
+    {
+        if (state == "Ended") Activate();
+        request = next;
+        awaitingEpisode = finished = played = seekable = allowPosition = endBySeek = resumePending = draggingTimeline = false;
+        sequence = position = duration = lastSave = 0;
+        poll = 0;
+        lastNatural = -1;
+        seekTarget = mark = undoPosition = null;
+        active = null;
+        watch = new WatchTracker();
+        prompt = new SegmentPrompt();
+        autoUsed.Clear();
+        segments.Clear();
+        segments.AddRange(next.Segments);
+        showSkipButton = next.ShowSkipButton;
+        state = "Opening";
+        Title = "栖幕 Muqi · " + next.Title;
+        titleText.Text = next.Title;
+        preview.ChangeMedia(new(next.Lease, next.NativeLibrary));
+        SetEpisodeButtons(next.CanPlayPrevious, next.CanPlayNext);
+        timecode.Text = "00:00";
+        durationLabel.Text = "--:--";
+        UpdateTimeline(0);
+        UpdatePauseControls(false);
+        ShowStatus("正在打开媒体…");
+        Open();
     }
 
     private void Tick()
@@ -707,10 +752,16 @@ internal sealed class PlayerWindow : Window
 
     private void Finish()
     {
-        finished = true;
-        cue.Visibility = Visibility.Collapsed;
         state = endBySeek ? "Stopped" : "Ended";
         if (!endBySeek) watch.FinishNaturally();
+        if (!endBySeek && request.KeepWindowOnEnd)
+        {
+            WindowFrame.AllowForeground(request.DesktopProcessId);
+            WaitForEpisode("播放已结束");
+            Emit(true);
+            return;
+        }
+        finished = true;
         Emit(true);
         Close();
     }
@@ -742,9 +793,33 @@ internal sealed class PlayerWindow : Window
 
     private void ChangeEpisode(EpisodeDirection direction)
     {
-        if (closing || !(direction == EpisodeDirection.Previous ? previousEpisode : nextEpisode).IsEnabled) return;
-        episodeChange = direction;
-        Close();
+        if (closing || awaitingEpisode || !(direction == EpisodeDirection.Previous ? previousEpisode : nextEpisode).IsEnabled) return;
+        state = "Stopped";
+        bool save = !finished;
+        WaitForEpisode("正在打开所选分集…");
+        Emit(save, episodeChange: direction);
+    }
+
+    private void WaitForEpisode(string message)
+    {
+        awaitingEpisode = finished = true;
+        timer.Stop();
+        danmuLookup?.Cancel();
+        SetDanmuVisible(false);
+        danmu = null;
+        if (currentMenu is { } menu) menu.IsOpen = false;
+        preview.Close();
+        cue.Visibility = Visibility.Collapsed;
+        FadeOsd();
+        chapterMarks.Children.Clear();
+        pause.IsEnabled = timeline.IsEnabled = seekable = allowPosition = false;
+        timeline.ToolTip = "媒体载入后可定位";
+        SetEpisodeButtons(false, false);
+        surface.StopObservingVideoWindow();
+        mpv?.Dispose();
+        mpv = null;
+        ShowStatus(message);
+        RevealFullscreenControls();
     }
 
     private void TrackMenu(string type)
@@ -797,7 +872,7 @@ internal sealed class PlayerWindow : Window
         ShowMenu(menu, chaptersButton);
     }
 
-    private void SettingsMenu()
+    private void SettingsMenu(bool atPointer = false)
     {
         var menu = new ContextMenu();
         Add(menu, "后退 10 秒", () => Seek(position - 10_000)).IsEnabled = seekable;
@@ -831,7 +906,7 @@ internal sealed class PlayerWindow : Window
                 $"{mpv?.Get("video-codec") ?? "无视频"} · {mpv?.Get("audio-codec-name") ?? "无音频"}\n" +
                 $"分辨率 {mpv?.Get("width")} × {mpv?.Get("height")} · {decoding}", "播放信息");
         });
-        ShowMenu(menu, settingsButton);
+        ShowMenu(menu, atPointer ? video : settingsButton, atPointer ? PlacementMode.MousePoint : PlacementMode.Top);
     }
 
     private void LoadDanmu()
@@ -868,7 +943,7 @@ internal sealed class PlayerWindow : Window
         {
             if (!lookup.IsCancellationRequested) ShowOsd("captions", "自动加载弹幕失败，可在播放设置中手动加载");
         }
-        finally { danmuLookup = null; }
+        finally { if (ReferenceEquals(danmuLookup, lookup)) danmuLookup = null; }
     }
 
     private void ApplyDanmu(DanmuOverlay overlay)
@@ -1003,12 +1078,14 @@ internal sealed class PlayerWindow : Window
         ShowOsd(muted ? "volume-x" : volume.Value < 45 ? "volume-1" : "volume-2", muted ? "静音" : $"音量 {volume.Value:0}%");
     }
 
-    private void ShowMenu(ContextMenu menu, FrameworkElement anchor)
+    private void ShowMenu(ContextMenu menu, FrameworkElement anchor, PlacementMode placement = PlacementMode.Top)
     {
+        if (currentMenu is { } previous) previous.IsOpen = false;
+        RevealFullscreenControls();
         currentMenu = menu;
         menu.Style = (Style)FindResource(typeof(ContextMenu));
         menu.PlacementTarget = anchor;
-        menu.Placement = PlacementMode.Top;
+        menu.Placement = placement;
         menu.Closed += (_, _) =>
         {
             if (ReferenceEquals(currentMenu, menu)) currentMenu = null;
@@ -1092,7 +1169,8 @@ internal sealed class PlayerWindow : Window
         Emit(false, detail: message);
     }
 
-    private void Emit(bool save, Segment? segment = null, string? detail = null, bool? showSkip = null)
+    private void Emit(bool save, Segment? segment = null, string? detail = null, bool? showSkip = null,
+        EpisodeDirection? episodeChange = null)
     {
         var update = new PlayerUpdate(request.Session, ++sequence, state, position, duration, played,
             watch.Completed, save && seekTarget is null && !resumePending, segment, detail, showSkip, (int)volume.Value,
@@ -1120,7 +1198,7 @@ internal sealed class PlayerWindow : Window
         preview.Close();
         cue.Visibility = Visibility.Collapsed;
         timer.Stop();
-        if (!finished || episodeChange.HasValue) { state = "Stopped"; Emit(!finished); }
+        if (!finished) { state = "Stopped"; Emit(true); }
         await latestUpdate;
         surface.StopObservingVideoWindow();
         mpv?.Dispose();

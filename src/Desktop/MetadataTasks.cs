@@ -137,9 +137,16 @@ public partial class MainWindow
         if (!artworkOnly || details == null || provider == null)
         {
             MetadataCandidate? candidate;
+            int? seriesProvider = null;
             try
             {
                 if (provider is int id) candidate = await tmdb.DetailAsync(asset.Parsed, id, ct, refresh);
+                else if ((seriesProvider = store.FindSeriesProvider(asset)) is int seriesId)
+                {
+                    candidate = await tmdb.DetailAsync(asset.Parsed, seriesId, ct, refresh);
+                    match = candidate == null ? new(null, true, "同目录已绑定作品中无法确认本集的季集。") :
+                        new(candidate, false, "已沿用同目录剧集绑定并核对季集。");
+                }
                 else
                 {
                     match = await tmdb.MatchAutomaticAsync(asset, ct, refresh);
@@ -163,7 +170,7 @@ public partial class MainWindow
                     match?.Reason ?? "TMDB 中的已绑定作品或季集无法确认。", Match: match));
                 return;
             }
-            if (!store.SaveScrapedMetadata(asset, candidate))
+            if (!store.SaveScrapedMetadata(asset, candidate, reuseSeriesBinding: seriesProvider != null))
             {
                 RecordResult(task, new(asset.Id, path, MetadataResultKind.Skipped, "文件或资料绑定已变化。"));
                 return;

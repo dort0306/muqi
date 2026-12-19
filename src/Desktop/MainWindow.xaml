@@ -6,7 +6,7 @@
     WindowStartupLocation="CenterScreen" Closing="CloseWindow" PreviewKeyDown="WindowKey"
     Style="{StaticResource {x:Type Window}}">
     <Window.Resources>
-        <ContextMenu x:Key="MediaMenu" Background="{DynamicResource Panel}"
+        <ContextMenu x:Key="MediaMenu" x:Shared="False" Background="{DynamicResource Panel}"
                      Foreground="{DynamicResource Ink}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="4">
             <ContextMenu.Template>
                 <ControlTemplate TargetType="ContextMenu">
@@ -412,6 +412,16 @@
                     </Grid>
                 </Border>
                 <DockPanel Grid.Row="1" x:Name="GalleryToolbar" Margin="0,18,0,10" LastChildFill="False">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BatchButton" Visibility="Collapsed" Margin="0,0,8,0"
+                                Content="批量编辑" ui:Icons.Name="square-pen" Click="OpenBatchMenu"
+                                ToolTip="按住 Ctrl 或 Shift 多选，也可按住左键拖动画框选择当前页的视频。"/>
+                        <Button x:Name="PrevButton" Content="上一页" ui:Icons.Name="chevron-left" ui:Icons.Only="True"
+                                Style="{StaticResource ToolButton}" Click="PreviousPage" AutomationProperties.Name="上一页" ToolTip="上一页"/>
+                        <TextBlock x:Name="PageSummary" Margin="10,0" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" FontSize="12"/>
+                        <Button x:Name="NextButton" Content="下一页" ui:Icons.Name="chevron-right" ui:Icons.Only="True"
+                                Style="{StaticResource ToolButton}" Click="NextPage" AutomationProperties.Name="下一页" ToolTip="下一页"/>
+                    </StackPanel>
                     <StackPanel x:Name="SeriesNavigation" DockPanel.Dock="Left" Orientation="Horizontal" Visibility="Collapsed">
                         <Button Content="返回剧集" ui:Icons.Name="chevron-left" Click="BackToSeries" Style="{StaticResource Ghost}"
                                 Margin="0,0,12,0" Padding="8,6"/>
@@ -425,16 +435,11 @@
                         </ListBox>
                     </StackPanel>
                     <TextBlock x:Name="GalleryTitle" Style="{StaticResource SectionTitle}" DockPanel.Dock="Left" Margin="2,0,0,0"/>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="PrevButton" Content="上一页" ui:Icons.Name="chevron-left" ui:Icons.Only="True"
-                                Style="{StaticResource ToolButton}" Click="PreviousPage" AutomationProperties.Name="上一页" ToolTip="上一页"/>
-                        <TextBlock x:Name="PageSummary" Margin="10,0" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" FontSize="12"/>
-                        <Button x:Name="NextButton" Content="下一页" ui:Icons.Name="chevron-right" ui:Icons.Only="True"
-                                Style="{StaticResource ToolButton}" Click="NextPage" AutomationProperties.Name="下一页" ToolTip="下一页"/>
-                    </StackPanel>
                 </DockPanel>
                 <ListBox Grid.Row="2" x:Name="MediaList" Style="{StaticResource DarkList}" AutomationProperties.Name="视频列表"
                          SelectionChanged="AssetSelection" MouseDoubleClick="DoublePlay" KeyDown="MediaKey"
+                         PreviewMouseLeftButtonDown="BeginMediaMarquee" PreviewMouseMove="MoveMediaMarquee"
+                         PreviewMouseLeftButtonUp="EndMediaMarquee" LostMouseCapture="MediaMarqueeCaptureLost"
                          VirtualizingPanel.IsVirtualizingWhenGrouping="True" Padding="0,0,8,0">
                     <ListBox.GroupStyle>
                         <GroupStyle>
@@ -482,6 +487,10 @@
                         </Style>
                     </ListBox.ItemContainerStyle>
                 </ListBox>
+                <Canvas Grid.Row="2" IsHitTestVisible="False" ClipToBounds="True">
+                    <Border x:Name="MediaMarquee" Visibility="Collapsed" Background="{DynamicResource AccentSoft}"
+                            BorderBrush="{DynamicResource Accent}" BorderThickness="1" Opacity=".65"/>
+                </Canvas>
             </Grid>
             <Border x:Name="EmptyHome" Grid.Row="2" Visibility="Collapsed" VerticalAlignment="Top" Padding="40,44"
                 BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="18">

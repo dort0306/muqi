@@ -17,7 +17,7 @@ public enum EpisodeDirection { Previous, Next }
 public sealed record PlayerRequest(string Session, MediaLease Lease, string Title, long Start,
     Segment[] Segments, bool AutoIntro, bool AutoCredits, string? NativeLibrary, bool ShowSkipButton = true, int Volume = 75,
     ThemePreference Theme = ThemePreference.Dark, bool CanPlayPrevious = false, bool CanPlayNext = false,
-    int DesktopProcessId = 0, DanmuPlayback? Danmu = null);
+    int DesktopProcessId = 0, DanmuPlayback? Danmu = null, bool KeepWindowOnEnd = false);
 public sealed record DanmuPlayback(string Title, DanmuMatch? Match, string? ServerAddress);
 public sealed record ThumbnailRequest(MediaLease Lease, string? NativeLibrary);
 public sealed record PlayerUpdate(string Session, long Seq, string State, long Position, long Duration,

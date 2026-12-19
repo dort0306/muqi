@@ -265,10 +265,118 @@ internal static class Version012Checks
                 queries.Single(x => x.Key.Contains("query=cache1&", StringComparison.Ordinal)).Value == 2,
                 "The 201st entry evicts the least recently used key while keeping a touched entry");
         }
+        await SeriesMetadataAsync(ct);
         await RetryAsync(ct);
 
         static Asset File(string path, LibraryKind kind) =>
             new("test", "source", path, Path.GetFileName(path), "version", 1, 0, null, false, Names.Parse(path, kind));
+    }
+
+    private static async Task SeriesMetadataAsync(CancellationToken ct)
+    {
+        const int provider = 178;
+        string directory = Path.Combine(Path.GetTempPath(), "muqi-series-metadata-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, "library.db");
+        var source = new MediaSource("tv", SourceKind.Local, LibraryKind.Tv, "Fixture", directory, MetadataEnabled: true);
+        const string season = @"D4DJ First Mix (2020)\Season 01";
+        bool competingAlias = false;
+        var requests = new ConcurrentDictionary<string, int>();
+        using var api = new Handler((uri, _) =>
+        {
+            requests.AddOrUpdate(uri.AbsolutePath, 1, (_, count) => count + 1);
+            string json = uri.AbsolutePath switch
+            {
+                "/3/search/tv" => """
+                    {"results":[{"id":178,"name":"电音派对","original_name":"D4DJ","first_air_date":"2020-10-30"},
+                        {"id":179,"name":"D4DJ Extra","first_air_date":"2020-12-01"}]}
+                    """,
+                "/3/tv/178/alternative_titles" => """{"id":178,"results":[{"title":"D4DJ First Mix"}]}""",
+                "/3/tv/179/alternative_titles" => competingAlias
+                    ? """{"id":179,"results":[{"title":"D4DJ First Mix"}]}""" : """{"id":179,"results":[]}""",
+                "/3/tv/178" => """
+                    {"id":178,"name":"电音派对","original_name":"D4DJ","first_air_date":"2020-10-30",
+                        "overview":"Series overview","poster_path":"/p.jpg","backdrop_path":"/b.jpg"}
+                    """,
+                "/3/tv/178/season/1" => JsonSerializer.Serialize(new
+                {
+                    season_number = 1, episodes = Enumerable.Range(1, 12).Select(episode_number =>
+                        new { episode_number, name = $"Episode {episode_number}" })
+                }),
+                _ => throw new InvalidOperationException("Unexpected TMDB path " + uri.AbsolutePath)
+            };
+            return Task.FromResult(Response(json));
+        });
+        using var client = new TmdbClient(api, () => "fixture", time: new SteppingClock());
+        try
+        {
+            using (var initial = new LibraryStore(path))
+            {
+                initial.SaveSource(source);
+                Add(initial, source, season, [.. Enumerable.Range(1, 12).Select(n => $"D4DJ First Mix (2020).S01E{n:00}.mkv"),
+                    "D4DJ First Mix (2020).S01E13E14.mkv", "D4DJ First Mix (2020).S01E15 {tmdb-179}.mkv",
+                    "D4DJ First Mix (2020) - 016.mkv", "D4DJ First Mix (2020).S01E17.mkv",
+                    "D4DJ First Mix (2020).S02E02.mkv", "D4DJ First Mix (2021).S01E18.mkv",
+                    "Unrelated.S01E19.mkv"]);
+                Add(initial, source, @"Other Edition\Season 01", "D4DJ First Mix (2020).S01E20.mkv");
+                var anotherSource = source with { Id = "other", Root = Path.Combine(directory, "other") };
+                initial.SaveSource(anotherSource);
+                Add(initial, anotherSource, season, "D4DJ First Mix (2020).S01E21.mkv");
+                var first = initial.Assets("S01E01").Single();
+                initial.Correct(first, "手工锁定剧名", "手工简介", provider);
+                var locked = initial.Assets("S01E17").Single();
+                initial.Correct(locked, "手工锁定分集", null, null);
+            }
+            using var store = new LibraryStore(path);
+            var second = store.Assets("S01E02").Single();
+            Check(store.FindSeriesProvider(second) == provider, "A previously corrected episode supplies the series ID after reopening");
+            foreach (string search in new[] { "S01E15", "016", "S01E17", "S02E02", "S01E18", "S01E19", "S01E20", "S01E21" })
+                Check(store.FindSeriesProvider(store.Assets(search).Single()) == null, "Do not reuse a binding for " + search);
+            var unmatched = store.Assets("S01E13E14").Single();
+            var firstBound = store.Assets("S01E01").Single();
+            long refresh = client.BeginRefresh();
+            var fetched = await client.DetailAsync(second.Parsed, provider, ct, refresh);
+            var firstDetails = await client.DetailAsync(firstBound.Parsed, provider, ct, refresh);
+            Check(firstDetails != null && store.SaveScrapedMetadata(firstBound, firstDetails) &&
+                store.Assets("S01E01").Single() is { Title: "手工锁定剧名", Overview: "手工简介" },
+                "Refreshing the original ID preserves its manual title and overview");
+            store.Correct(firstBound, firstBound.Title, firstBound.Overview, 179);
+            Check(fetched != null && !store.SaveScrapedMetadata(second, fetched, reuseSeriesBinding: true),
+                "An in-flight refresh cannot save a superseded peer binding");
+            store.Correct(store.Assets("S01E01").Single(), firstBound.Title, firstBound.Overview, provider);
+            Check(store.ExcludeFile(firstBound) && store.FindSeriesProvider(second) == null, "An excluded peer cannot supply an ID");
+            store.RestoreFile(store.ExcludedFiles().Single());
+            Check(store.FindSeriesProvider(unmatched) == provider &&
+                await client.DetailAsync(unmatched.Parsed, provider, ct, refresh) == null,
+                "Every episode in a merged file must exist before reusing an ID");
+            for (int episode = 2; episode <= 12; episode++)
+            {
+                var asset = store.Assets($"S01E{episode:00}").Single();
+                Check(store.FindSeriesProvider(asset) == provider &&
+                    await client.DetailAsync(asset.Parsed, provider, ct, refresh) is { } candidate &&
+                    store.SaveScrapedMetadata(asset, candidate, reuseSeriesBinding: true) &&
+                    store.VisibleFile(source.Id, asset.Id) is { ProviderId: provider } updated &&
+                    updated.Details?.EpisodeTitle == $"Episode {episode}", "Reuse and persist the verified ID for episode " + episode);
+            }
+            Check(store.BrowseEpisodes("tv:178", 1, 0, 20).Count == 12 &&
+                requests.Count == 2 && requests.Values.All(calls => calls == 1),
+                "All twelve episodes appear in the series view after one detail and one season request and no search");
+            store.Correct(store.Assets("S01E12").Single(), "另一个作品", null, 179);
+            Check(store.FindSeriesProvider(unmatched) == null, "Conflicting bindings cannot be inherited");
+
+            var aliasMatch = await client.MatchAutomaticAsync(second, ct, refresh);
+            Check(aliasMatch.Candidate is { Id: provider, Title: "电音派对" } &&
+                aliasMatch.Evidence?.First().TitleScore == 1 && requests["/3/tv/178/alternative_titles"] == 1,
+                "A verified alias supplies title evidence while the displayed title remains localized");
+            competingAlias = true;
+            Check(await client.MatchAutomaticAsync(second, ct, client.BeginRefresh()) is { Candidate: null, NeedsReview: true },
+                "An alias shared by two same-year candidates still requires review");
+        }
+        finally { Directory.Delete(directory, true); }
+
+        static void Add(LibraryStore store, MediaSource source, string directory, params string[] names) =>
+            store.Index(source, "fixture", new(directory,
+                names.Select(name => new MediaEntry(Path.Combine(directory, name), name, 100, 1, null, null)).ToArray(), true));
     }
 
     private static async Task RetryAsync(CancellationToken ct)

@@ -79,6 +79,13 @@ internal static class MetadataChecks
             }
             using var reopened = new LibraryStore(path);
             Check(reopened.Assets().Single().Title == "其他影片", "Manual metadata survives restart");
+            var movie = reopened.Assets().Single();
+            reopened.Correct(movie, movie.Title, null, null);
+            Check(reopened.Assets("", "电影").Count == 0 && reopened.Assets("", "待确认").Single().Id == movie.Id,
+                "A manually locked title without a TMDB identity remains in review");
+            reopened.Correct(movie, movie.Title, null, 72);
+            Check(reopened.Assets("", "电影").Single().Id == movie.Id && reopened.Assets("", "待确认").Count == 0,
+                "Binding a TMDB movie moves it out of review");
             var series = source with { Id = "tv", Root = "https://storage.example/series/", Library = LibraryKind.Tv };
             reopened.SaveSource(series with { Library = LibraryKind.Movie });
             reopened.SaveSource(series);
@@ -86,25 +93,40 @@ internal static class MetadataChecks
                 new("Example%20Show.S01E01.mp4", "Example Show.S01E01.mp4", 41, 2, null, "\"tv1\""),
                 new("Example%20Show.S01E02.mp4", "Example Show.S01E02.mp4", 42, 3, null, "\"tv2\"")], true));
             var home = reopened.Browse("", "首页推荐", 0, 48);
-            Check(home.Count == 2 && reopened.Assets("", "剧集").Count == 2 &&
+            Check(home.Count == 2 && reopened.Assets("", "剧集").Count == 0 && reopened.Assets("", "待确认").Count == 2 &&
                 reopened.Sources().Single(x => x.Id == "tv").Library == LibraryKind.Tv,
-                "Home shows a series once, episode views retain the separate files, and source identity survives type edits");
+                "Home shows a series once, and unbound episodes enter review after a source type edit");
             reopened.Index(series, "tv-scan", new("", [
                 new("Example%20Show.S02E01.mp4", "Example Show.S02E01.mp4", 43, 4, null, "\"tv3\""),
                 new("Same%20Name.S01E01.mp4", "Same Name.S01E01.mp4", 44, 5, null, "\"tv4\""),
                 new("Example%20Show%20%282010%29.S01E01.mp4", "Example Show (2010).S01E01.mp4", 45, 6, null, "\"tv5\"")], true));
-            var episode = reopened.Assets("", "剧集").Single(x => x.Name == "Example Show.S01E02.mp4");
+            var episode = reopened.Assets("", "待确认").Single(x => x.Name == "Example Show.S01E02.mp4");
             var poster = new MediaDetails("Example Show", 2020, null, null, null, null, [], [], null, null,
                 "/series.jpg", null, PosterKey: new string('A', 64));
             reopened.Correct(episode, "示例剧集", null, 178, poster);
+            Check(reopened.BrowseSeries("S01E01", 0, 10).Count == 0, "Unbound episodes do not match series searches");
+            var similar = reopened.Assets("", "待确认").Single(x => x.Name == "Example Show.S01E01.mp4");
+            reopened.Correct(similar, "示例剧集", null, 178);
             var shelf = reopened.BrowseSeries("S01E01", 0, 10);
             var cover = shelf.Covers.Single(x => x.Key == "tv:178");
-            Check(shelf.Count == 3 && cover.Asset.Id == episode.Id && cover.FileCount == 3 && cover.Asset.Details?.PosterKey == poster.PosterKey,
+            Check(shelf.Count == 1 && cover.Asset.Id == episode.Id && cover.FileCount == 2 && cover.Asset.Details?.PosterKey == poster.PosterKey,
                 "Series cards reuse available covers even if a different episode matches the search");
-            Check(reopened.Seasons(cover.Key).SequenceEqual([1, 2]) &&
+            Check(reopened.Seasons(cover.Key).SequenceEqual([1]) &&
                 reopened.BrowseEpisodes(cover.Key, 1, 0, 8).Assets.Select(x => x.Parsed.Episodes[0]).SequenceEqual([1, 2]) &&
-                reopened.BrowseEpisodes(cover.Key, 2, 0, 8).Assets.Single().Parsed.Season == 2,
-                "Season selection retains numeric order, includes unmatched episodes and separates same-title releases");
+                reopened.BrowseEpisodes(cover.Key, 2, 0, 8).Count == 0,
+                "Unbound episodes stay in review and are excluded from the matched series view");
+            var batch = reopened.SeriesFiles(cover.Key);
+            bool rejected = false;
+            try { reopened.EditMetadata([batch[0], batch[1] with { Version = "stale" }], "不应保存", false, null); }
+            catch (IOException) { rejected = true; }
+            Check(rejected && reopened.SeriesFiles(cover.Key).All(x => x.Title == "示例剧集"),
+                "A stale batch member rolls back writes to earlier members");
+            reopened.EditMetadata(batch, null, true, "共同简介");
+            reopened.SetWatched(batch, true);
+            Check(reopened.SeriesFiles(cover.Key).All(x => x.Title == "示例剧集" && x.Overview == "共同简介" &&
+                x.ProviderId == 178 && reopened.GetProgress(x)?.Watched == true) &&
+                reopened.Assets("", "待确认").All(x => x.Overview != "共同简介"),
+                "Batch edits preserve existing titles and identities and affect only the selected series files");
             var adjacent = EpisodeOrder.Adjacent(episode, reopened.SeriesEpisodes(episode));
             Check(adjacent.Previous?.Name == "Example Show.S01E01.mp4" && adjacent.Next?.Name == "Example Show.S02E01.mp4",
                 "Episode navigation shares library series identity and crosses consecutive seasons");

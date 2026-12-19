@@ -13,11 +13,16 @@
 
 .EXAMPLE
 .\packaging\pack-release.ps1 -Configuration Release -SkipBuild
+
+.EXAMPLE
+.\packaging\pack-release.ps1 -Version 0.1.2 -Name muqi-v0.1.2-portable-win-x64
 #>
 [CmdletBinding()]
 param(
     [string] $Configuration = 'Release',
     [string] $Name = 'muqi-portable-win-x64',
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string] $Version,
     [switch] $SkipBuild
 )
 
@@ -36,7 +41,9 @@ function Get-BinPath([string] $project) {
 if (-not $SkipBuild) {
     Push-Location $repo
     try {
-        & dotnet build (Join-Path $repo 'muqi.slnx') -c $Configuration -m:1
+        $buildArgs = @('build', (Join-Path $repo 'muqi.slnx'), '-c', $Configuration, '-m:1')
+        if ($Version) { $buildArgs += "-p:Version=$Version" }
+        & dotnet @buildArgs
         if ($LASTEXITCODE -ne 0) { throw "Release 构建失败（exit $LASTEXITCODE）。" }
     }
     finally { Pop-Location }
@@ -52,6 +59,11 @@ $layout = @(
         'Muqi.SourceHost.deps.json', 'Muqi.SourceHost.runtimeconfig.json') }
 )
 
+$actualVersion = [Reflection.AssemblyName]::GetAssemblyName((Join-Path (Get-BinPath 'Desktop') 'Muqi.dll')).Version.ToString(3)
+if ($Version -and $Version -ne $actualVersion) {
+    throw "构建输出版本为 $actualVersion，与指定的 $Version 不符。"
+}
+
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path (Join-Path $stage 'licenses') -Force | Out-Null
 
@@ -66,7 +78,8 @@ foreach ($group in $layout) {
 
 Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $stage 'LICENSE') -Force
 Copy-Item (Join-Path $repo 'licenses\Lucide.txt') (Join-Path $stage 'licenses\Lucide.txt') -Force
-Copy-Item (Join-Path $PSScriptRoot 'README.portable.md') (Join-Path $stage 'README.md') -Force
+$readme = Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $PSScriptRoot 'README.portable.md')
+$readme.Replace('{{Version}}', $actualVersion) | Set-Content -Encoding utf8NoBOM -NoNewline -LiteralPath (Join-Path $stage 'README.md')
 
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem

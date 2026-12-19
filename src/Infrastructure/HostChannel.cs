@@ -70,6 +70,7 @@ public sealed class ChildHost : IAsyncDisposable
     private int disposed;
     public HostChannel Channel { get; }
     public int ProcessId => process.Id;
+    public Task WaitForExitAsync(CancellationToken ct) => process.WaitForExitAsync(ct);
 
     private ChildHost(Process process, SafeFileHandle job, HostChannel channel) =>
         (this.process, this.job, Channel) = (process, job, channel);

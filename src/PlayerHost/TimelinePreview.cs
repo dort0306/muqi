@@ -12,7 +12,7 @@ namespace Muqi.PlayerHost;
 internal sealed class TimelinePreview
 {
     private const double Width = 180;
-    private readonly ThumbnailRequest request;
+    private ThumbnailRequest request;
     private readonly Slider timeline;
     private readonly Canvas layer;
     public Border Card { get; }
@@ -77,6 +77,12 @@ internal sealed class TimelinePreview
         image.Source = null;
     }
 
+    public void ChangeMedia(ThumbnailRequest next)
+    {
+        Close();
+        request = next;
+    }
+
     private void Schedule()
     {
         if (Card.IsVisible && capture == null && requested != attempted) throttle.Start();
@@ -93,7 +99,8 @@ internal sealed class TimelinePreview
         int started = generation;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         capture = timeout;
-        byte[]? jpeg = await Task.Run(() => ThumbnailCapture.Take(request, timeout.Token, target));
+        var media = request;
+        byte[]? jpeg = await Task.Run(() => ThumbnailCapture.Take(media, timeout.Token, target));
         capture = null;
         if (!Card.IsVisible) return;
         if (started == generation)

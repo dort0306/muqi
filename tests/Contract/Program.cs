@@ -257,6 +257,8 @@ static void Exclusions()
             var asset = store.Assets(extra.Name, "文件", source.Id).Single();
             assetId = asset.Id;
             var remaining = store.Assets(episode.Name, "文件", source.Id).Single();
+            store.Correct(asset, asset.Title, null, 123);
+            store.Correct(remaining, remaining.Title, null, 123);
             string series = store.SeriesKey(asset.Id)!;
             Equal(2, store.BrowseEpisodes(series, 1, 0, 48).Count);
             Equal(asset.Id, store.Assets("", "首页推荐", source.Id).Single().Id);
@@ -508,7 +510,9 @@ static async Task NativePlayer(string native, string video)
     {
         Environment.SetEnvironmentVariable("HTTP_PROXY", "http://127.0.0.1:1");
         Environment.SetEnvironmentVariable("NO_PROXY", null);
-        await Play(new MediaLease(broker.Address, fixtureBytes.Length, true, "remote"), 3000, "remote");
+        var remote = new MediaLease(broker.Address, fixtureBytes.Length, true, "remote");
+        await Play(remote, 3000, "remote");
+        await ReuseWindow(remote);
     }
     finally
     {
@@ -550,6 +554,50 @@ static async Task NativePlayer(string native, string video)
             Equal(true, update.Watched);
             Equal(true, update.Duration > 5000);
             break;
+        }
+    }
+
+    async Task ReuseWindow(MediaLease remote)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        await using var player = await ChildHost.StartAsync("PlayerHost", deadline.Token);
+        using var process = System.Diagnostics.Process.GetProcessById(player.ProcessId);
+        var first = new PlayerRequest("first", new(video, fixtureBytes.Length, true, "local"), "First fixture",
+            0, [], false, false, native, CanPlayNext: true, KeepWindowOnEnd: true);
+        await player.Channel.SendAsync("play", first, deadline.Token);
+        var ended = await ReadUntil("first", x => x.State == "Ended");
+        Equal(true, ended.Watched);
+        process.Refresh();
+        nint window = process.MainWindowHandle;
+        Equal(true, window != 0);
+        await player.Channel.SendAsync("play", first with
+        {
+            Session = "second", Title = "Second fixture", Lease = remote, Start = 3000,
+            CanPlayPrevious = true, CanPlayNext = false, KeepWindowOnEnd = false
+        }, deadline.Token);
+        var playing = await ReadUntil("second", x => x.State == "Playing" && x.Played);
+        process.Refresh();
+        Equal(window, process.MainWindowHandle);
+        Equal(true, process.MainWindowTitle.EndsWith("Second fixture", StringComparison.Ordinal));
+        Equal(true, playing.Seq < ended.Seq);
+        Equal(false, playing.Watched);
+        Equal(true, playing.Position >= 2750);
+        await player.Channel.SendAsync("stop", true, deadline.Token);
+        var stopped = await ReadUntil("second", x => x.State == "Stopped");
+        Equal(true, stopped.Save);
+
+        async Task<PlayerUpdate> ReadUntil(string session, Func<PlayerUpdate, bool> accept)
+        {
+            long sequence = 0;
+            while (true)
+            {
+                var update = HostChannel.Payload<PlayerUpdate>(await player.Channel.ReadAsync(deadline.Token));
+                Equal(session, update.Session);
+                Equal(true, update.Seq > sequence);
+                sequence = update.Seq;
+                if (update.State == "Error") throw new IOException(update.Detail);
+                if (accept(update)) return update;
+            }
         }
     }
 }

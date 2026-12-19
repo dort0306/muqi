@@ -382,9 +382,9 @@ public sealed class LibraryStore : IDisposable
                     AND (?='' OR instr(lower(a.name),lower(?))>0 OR instr(lower(a.parsed),lower(?))>0
                       OR instr(lower(a.title_override),lower(?))>0 OR instr(lower(a.local_title),lower(?))>0
                       OR instr(lower(json_extract(m.details,'$.OriginalTitle')),lower(?))>0)
-            AND CASE ? WHEN '电影' THEN json_extract(a.parsed,'$.Kind')=0
-                WHEN '剧集' THEN json_extract(a.parsed,'$.Kind')=1
-                WHEN '待确认' THEN a.locked=0 AND a.provider_id IS NULL
+            AND CASE ? WHEN '电影' THEN json_extract(a.parsed,'$.Kind')=0 AND a.provider_id BETWEEN 1 AND 2147483647
+                WHEN '剧集' THEN json_extract(a.parsed,'$.Kind')=1 AND a.provider_id BETWEEN 1 AND 2147483647
+                WHEN '待确认' THEN NOT coalesce(a.provider_id BETWEEN 1 AND 2147483647, 0)
                 WHEN '继续观看' THEN p.watched=0 AND p.position>=30000
                 WHEN '首页推荐' THEN s.name<>'@direct' OR (p.watched=0 AND p.position>=30000)
                 WHEN '联网资料' THEN s.metadata=1 AND a.missing=0 AND
@@ -432,6 +432,7 @@ public sealed class LibraryStore : IDisposable
                 FROM SeriesMembers member JOIN Matching match ON match.series_key=member.series_key
                 JOIN Asset a ON a.id=member.id
                 LEFT JOIN AssetMetadata m ON m.asset=a.id AND m.provider=a.provider_id AND m.kind=1
+                WHERE a.provider_id BETWEEN 1 AND 2147483647
             )
             """;
         var covers = db.Query(matching + ranking + " " + AssetColumns + ", c.series_key, c.file_count " + AssetJoin + """
@@ -453,7 +454,7 @@ public sealed class LibraryStore : IDisposable
 
     public List<int> Seasons(string series) => db.Query(SeriesIndex + """
          SELECT DISTINCT coalesce(json_extract(a.parsed,'$.Season'),-1) AS season
-        FROM SeriesMembers sm JOIN Asset a ON a.id=sm.id WHERE sm.series_key=?
+        FROM SeriesMembers sm JOIN Asset a ON a.id=sm.id WHERE sm.series_key=? AND a.provider_id BETWEEN 1 AND 2147483647
         ORDER BY CASE WHEN season>0 THEN 0 WHEN season=0 THEN 1 ELSE 2 END, season
         """, r => (int)r.Number(0), series);
 
@@ -462,6 +463,7 @@ public sealed class LibraryStore : IDisposable
         const string filter = """
              JOIN SeriesMembers sm ON sm.id=a.id
             WHERE sm.series_key=? AND coalesce(json_extract(a.parsed,'$.Season'),-1)=?
+                AND a.provider_id BETWEEN 1 AND 2147483647
             """;
         int count = (int)db.Query(SeriesIndex + " SELECT count(*) " + AssetJoin + filter, r => r.Number(0), series, season).Single();
         int current = ClampPage(page, pageSize, count);
@@ -471,6 +473,11 @@ public sealed class LibraryStore : IDisposable
             """, ReadAsset, series, season, pageSize, current * pageSize);
         return (episodes, count, current);
     }
+
+    public List<Asset> SeriesFiles(string series) => db.Query(SeriesIndex + " " + AssetColumns + " " + AssetJoin + """
+         JOIN SeriesMembers sm ON sm.id=a.id
+        WHERE sm.series_key=? AND a.provider_id BETWEEN 1 AND 2147483647
+        """, ReadAsset, series);
 
     private const string RankedHome = """
         WITH Home AS (
@@ -499,6 +506,27 @@ public sealed class LibraryStore : IDisposable
 
     public Asset? VisibleFile(string source, string id) => db.Query(AssetColumns + " " + AssetJoin +
         " WHERE a.source=? AND a.id=? AND s.disabled=0 AND " + VisibleAsset, ReadAsset, source, id).SingleOrDefault();
+
+    public int? FindSeriesProvider(Asset asset)
+    {
+        var parsed = asset.Parsed;
+        if (asset.Matched || asset.ProviderId != null || asset.Missing || parsed.Kind != LibraryKind.Tv ||
+            parsed.Season == null || parsed.Episodes.Length == 0 || parsed.NeedsReview ||
+            parsed.IdConflict || parsed.Tmdb != null || parsed.Imdb != null) return null;
+
+        var providers = db.Query("""
+            SELECT DISTINCT a.provider_id
+            FROM Asset target JOIN Asset a ON a.source=target.source AND a.directory=target.directory AND a.id<>target.id
+            WHERE target.id=? AND a.missing=0 AND a.provider_id BETWEEN 1 AND 2147483647
+                AND json_extract(a.parsed,'$.Kind')=1
+                AND json_extract(a.parsed,'$.Title') COLLATE NOCASE=?
+                AND json_extract(a.parsed,'$.Year') IS ?
+                AND json_extract(a.parsed,'$.Season')=?
+                AND json_array_length(a.parsed,'$.Episodes')>0
+                AND coalesce(json_extract(a.parsed,'$.NeedsReview'),0)=0 AND
+            """ + " " + VisibleAsset + " LIMIT 2", r => (int)r.Number(0), asset.Id, parsed.Title, parsed.Year, parsed.Season);
+        return providers.Count == 1 ? providers[0] : null;
+    }
 
     public List<(string Id, string Path)> MetadataQueue(string source, bool force) => db.Query(
         "SELECT a.id,a.path " + AssetFilter + " ORDER BY a.name,a.id",
@@ -601,6 +629,26 @@ public sealed class LibraryStore : IDisposable
         ON CONFLICT(profile,asset,version) DO UPDATE SET watched=excluded.watched,revision=Progress.revision+1
         """, asset.Id, asset.Version, watched);
 
+    public void SetWatched(IReadOnlyList<Asset> assets, bool watched) => db.Transaction(() =>
+    {
+        foreach (var asset in assets) SetWatched(CurrentBatchAsset(asset), watched);
+    });
+
+    public void EditMetadata(IReadOnlyList<Asset> assets, string? title, bool editOverview, string? overview) =>
+        db.Transaction(() =>
+        {
+            foreach (var selected in assets)
+            {
+                var asset = CurrentBatchAsset(selected);
+                db.Execute("UPDATE Asset SET title_override=?,overview=?,locked=1 WHERE id=?",
+                    title ?? asset.Title, editOverview ? overview : asset.Overview, asset.Id);
+            }
+        });
+
+    private Asset CurrentBatchAsset(Asset selected) =>
+        VisibleFile(selected.SourceId, selected.Id) is { } asset && asset.Version == selected.Version
+            ? asset : throw new IOException("所选文件已变化，请重新选择。");
+
     public List<Segment> Segments(Asset asset) => db.Query("""
         SELECT id,kind,start,end,confirmed,origin FROM Segment WHERE asset=? AND version=? ORDER BY start
         """, r => new Segment(r.Text(0)!, (SegmentKind)r.Number(1), r.Number(2), r.Number(3),
@@ -649,12 +697,14 @@ public sealed class LibraryStore : IDisposable
         });
     }
 
-    public bool SaveScrapedMetadata(Asset asset, MetadataCandidate candidate)
+    public bool SaveScrapedMetadata(Asset asset, MetadataCandidate candidate, bool reuseSeriesBinding = false)
     {
         if (candidate.Details is not { } details || (asset.ProviderId is int current && current != candidate.Id)) return false;
         bool saved = false;
         db.Transaction(() =>
         {
+            if (reuseSeriesBinding && (VisibleFile(asset.SourceId, asset.Id) is not { } target ||
+                FindSeriesProvider(target) != candidate.Id)) return;
             var matches = db.Query("""
                 SELECT 1 FROM Asset a JOIN Source s ON s.id=a.source WHERE a.id=? AND a.version=? AND a.missing=0
                     AND a.provider_id IS ? AND (a.locked=0 OR a.provider_id IS NOT NULL) AND s.disabled=0 AND s.metadata=1

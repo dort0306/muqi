@@ -104,6 +104,19 @@ public sealed partial class TmdbClient : IDisposable
             .Select(x => (Candidate: x, Match: Matching.Score(parsed, x.Title, x.Original, x.Year, folder)))
             .ToArray();
         if (scored.Length == 0) return new(null, search.Incomplete, search.Incomplete ? "候选结果不完整。" : "TMDB 未返回候选。", query);
+        double requiredTitle = parsed.Year == null ? 1 : .92;
+        bool checkAliases = parsed.Kind == LibraryKind.Tv && !search.Incomplete && scored.Length <= 5 &&
+            !scored.Any(x => !x.Match.YearConflict && x.Match.Title >= requiredTitle);
+        if (checkAliases)
+        {
+            for (int index = 0; index < scored.Length; index++)
+            {
+                var (candidate, score) = scored[index];
+                if (score.YearConflict) continue;
+                var aliases = await AlternativeTvTitlesAsync(candidate.Id, ct, refresh);
+                scored[index] = (candidate, Matching.Score(parsed, candidate.Title, candidate.Original, candidate.Year, folder, aliases));
+            }
+        }
         bool strongYear = parsed.Year != null && scored.Any(x => x.Match.Title == 1 && x.Candidate.Year == parsed.Year);
         double Rank(MetadataCandidate candidate, (double Score, double Title, double Context, bool YearConflict) score) =>
             strongYear ? (0.6 * score.Title + 0.25 * (candidate.Year == parsed.Year ? 1 :
@@ -116,7 +129,7 @@ public sealed partial class TmdbClient : IDisposable
         {
             if (item.Match.YearConflict) rejected[item.Candidate.Id] = "年份冲突";
             else if (parsed.Year == null && item.Match.Title < 1) rejected[item.Candidate.Id] = "没有年份且标题不完全一致";
-            else if (parsed.Year != null && (item.Match.Title < .92 || item.Rank < .90))
+            else if (parsed.Year != null && (item.Match.Title < requiredTitle || item.Rank < .90))
                 rejected[item.Candidate.Id] = "低于自动确认阈值";
         }
         if (parsed.Year == null)
@@ -151,12 +164,21 @@ public sealed partial class TmdbClient : IDisposable
                 rejected[selected.Id] = "详情的类型、年份或季集无法确认";
                 return Result(null, true, "详情未通过核对。");
             }
-            return Result(detail, false, reason);
+            return Result(detail, false, checkAliases ? "已核对 TMDB 别名及季集。" : reason);
         }
 
         AutomaticMatch Result(MetadataCandidate? candidate, bool review, string reason) => new(candidate, review, reason, query,
             ranked.Take(5).Select(x => new MatchEvidence(x.Candidate.Id, x.Candidate.Title, x.Candidate.Year, x.Rank,
                 x.Match.Title, x.Match.Context, rejected.GetValueOrDefault(x.Candidate.Id))).ToArray());
+    }
+
+    private async Task<string[]> AlternativeTvTitlesAsync(int id, CancellationToken ct, long refresh)
+    {
+        var data = await GetAsync($"tv/{id}/alternative_titles", "zh-CN", ct, refresh);
+        if (data.ValueKind == JsonValueKind.Undefined) return [];
+        if (Child(data, "results").ValueKind != JsonValueKind.Array || Integer(data, "id") is int actual && actual != id)
+            throw new TmdbRequestException("TMDB 返回了无法核对的剧集别名。");
+        return Items(data, "results").Take(64).Select(item => Get(item, "title")).OfType<string>().ToArray();
     }
 
     public async Task<MetadataCandidate?> DetailAsync(MediaName parsed, int id, CancellationToken ct, long refresh = -1)
